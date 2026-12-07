@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 
 namespace Singularity.Apps.DriveWriter {
 
@@ -163,11 +163,11 @@ namespace Singularity.Apps.DriveWriter {
         public async void restore_model (Variant model) throws Error {
         }
 
-        public string window_kind (Gtk.Window w) {
+        public string window_kind (Sit.Window w) {
             return (w is WriterWindow) ? "writer" : "";
         }
 
-        public Variant save_window (Gtk.Window w) {
+        public Variant save_window (Sit.Window w) {
             return ((WriterWindow) w).save_migration ();
         }
 
@@ -180,7 +180,7 @@ namespace Singularity.Apps.DriveWriter {
             return all;
         }
 
-        public async Gtk.Window? rebuild_window (string kind, Variant data) throws Error {
+        public async Sit.Window? rebuild_window (string kind, Variant data) throws Error {
             if (kind != "writer") return null;
             WriterWindow? w = null;
             foreach (var x in get_windows ()) {
