@@ -236,7 +236,7 @@ namespace Singularity.Apps.DriveWriter {
 
             drive_stack = new Stack ();
             drive_stack.vhomogeneous = false;
-            drive_group = new PreferencesGroup (_("Drives"), _("Choose one or more drives. Everything on them will be erased."));
+            drive_group = new PreferencesGroup (_("Drives"), _("Erases every selected drive."));
             drive_stack.add_named (drive_group, "list");
             no_drives = new StatusPage ();
             no_drives.icon_name = "drive-removable-media-symbolic";
@@ -340,7 +340,7 @@ namespace Singularity.Apps.DriveWriter {
             title.xalign = 0;
             title.add_css_class ("title-2");
             texts.append (title);
-            var about = new Label (_("After an image is written, a drive can no longer hold files. Restoring erases it and gives it one empty partition."));
+            var about = new Label (_("Erases a drive written with an image and creates one empty partition."));
             about.xalign = 0;
             about.wrap = true;
             about.add_css_class ("dim-label");
@@ -350,7 +350,7 @@ namespace Singularity.Apps.DriveWriter {
 
             restore_stack = new Stack ();
             restore_stack.vhomogeneous = false;
-            restore_group = new PreferencesGroup (_("Drive"), _("Everything on the chosen drive will be erased."));
+            restore_group = new PreferencesGroup (_("Drive"), _("Erases the selected drive."));
             restore_stack.add_named (restore_group, "list");
             restore_none = new StatusPage ();
             restore_none.icon_name = "drive-removable-media-symbolic";
@@ -652,7 +652,7 @@ namespace Singularity.Apps.DriveWriter {
                     break;
                 case CheckState.MISMATCH:
                     check_row.title = _("The Image Does Not Match Its Checksum");
-                    check_row.subtitle = _("It may be damaged or changed. Download it again, or check that the checksum belongs to this image.");
+                    check_row.subtitle = _("The image may be damaged or altered. Download it again, or check that the checksum matches this image.");
                     check_row.icon_name = "dialog-error-symbolic";
                     break;
                 case CheckState.FAILED:
@@ -811,10 +811,10 @@ namespace Singularity.Apps.DriveWriter {
             if (client == null || drives.size == 0) {
                 if (client == null) {
                     no_drives.title = client_loading ? _("Looking for Drives") : _("Drives Are Not Available");
-                    no_drives.description = client_loading ? "" : _("The disk service of this computer could not be reached. %s").printf (client_error);
+                    no_drives.description = client_loading ? "" : _("Disk service unreachable. %s").printf (client_error);
                 } else {
                     no_drives.title = _("No Drive Found");
-                    no_drives.description = _("Insert a USB drive or memory card. It appears here as soon as it is ready.");
+                    no_drives.description = _("No USB drive or memory card.");
                 }
                 drive_stack.visible_child_name = "none";
                 chosen.clear ();
@@ -906,10 +906,10 @@ namespace Singularity.Apps.DriveWriter {
             var kind = restore_kind ();
             fs_row.subtitle = kind == FileSystemKind.EXFAT
                 ? _("For files larger than 4 GB. Works on recent computers, cameras and TVs.")
-                : _("Works almost everywhere. Single files are limited to 4 GB.");
+                : _("Works almost everywhere. Files up to 4 GB.");
             string? label_problem = kind.check_label (kind.normalize_label (label_row.text));
             string? problem = null;
-            if (kind == FileSystemKind.EXFAT && !exfat_available) problem = _("exFAT cannot be created on this computer. Choose FAT32.");
+            if (kind == FileSystemKind.EXFAT && !exfat_available) problem = _("exFAT is unavailable on this computer. Choose FAT32.");
             label_row.subtitle = label_problem ?? (kind == FileSystemKind.FAT32 ? _("Up to 11 characters, shown in capitals") : _("Up to 15 characters"));
             if (label_problem != null) label_row.add_css_class ("error");
             else label_row.remove_css_class ("error");
@@ -945,9 +945,9 @@ namespace Singularity.Apps.DriveWriter {
                 bool unknown = false;
                 foreach (var d in targets) if (image.fits (d.size) == Fit.UNKNOWN) unknown = true;
                 if (check_state == CheckState.MISMATCH) {
-                    fit = _("Writing is blocked because the image does not match its checksum. Forget the checksum to write anyway.");
+                    fit = _("Checksum mismatch. Forget the checksum to write anyway.");
                 } else if (unknown) {
-                    fit = _("The size of this image is only known once it is decompressed. Writing stops if it does not fit.");
+                    fit = _("Size unknown until decompressed. Writing stops if it does not fit.");
                 } else if (drives.size > 0 && drive_rows.size > 0 && checks.size > 0) {
                     bool any = false;
                     foreach (var d in drives) if (image.fits (d.size) != Fit.TOO_LARGE) any = true;
@@ -966,13 +966,13 @@ namespace Singularity.Apps.DriveWriter {
             if (targets.size == 1) {
                 var target = targets[0];
                 dlg = new ConfirmDialog (app, _("Erase %s?").printf (target.title), "drive-removable-media",
-                    _("Everything on %s (%s, %s) will be permanently erased and replaced by %s.").printf (target.title, Format.size (target.size), target.device, image.name),
+                    _("Erases %s (%s, %s) and writes %s.").printf (target.title, Format.size (target.size), target.device, image.name),
                     _("Erase and Write"), ConfirmDialog.ActionStyle.DESTRUCTIVE);
             } else {
                 string[] names = {};
                 foreach (var t in targets) names += "%s (%s)".printf (t.title, t.device);
                 dlg = new ConfirmDialog (app, ngettext ("Erase %d Drive?", "Erase %d Drives?", targets.size).printf (targets.size), "drive-multidisk",
-                    _("Everything on these drives will be permanently erased and replaced by %s:").printf (image.name) + "\n" + string.joinv ("\n", names),
+                    _("Erases these drives and writes %s:").printf (image.name) + "\n" + string.joinv ("\n", names),
                     _("Erase and Write"), ConfirmDialog.ActionStyle.DESTRUCTIVE);
             }
             dlg.transient_for = this;
@@ -990,7 +990,7 @@ namespace Singularity.Apps.DriveWriter {
                 return;
             }
             var dlg = new ConfirmDialog (app, _("Stop Writing?"), "drive-removable-media",
-                _("Drives that are being written are left partly written and will not work until they are written again or restored."),
+                _("Drives in progress stay partly written and unusable until written again or restored."),
                 _("Stop"), ConfirmDialog.ActionStyle.DESTRUCTIVE);
             dlg.transient_for = this;
             dlg.modal = true;
@@ -1084,7 +1084,7 @@ namespace Singularity.Apps.DriveWriter {
                 bool ok = yield run_check (true);
                 if (!ok) {
                     if (check_state == CheckState.MISMATCH) {
-                        finish_error (_("The Image Does Not Match Its Checksum"), _("Nothing was written. %s may be damaged or changed. Download it again, or check that the checksum belongs to this image.").printf (image.name));
+                        finish_error (_("The Image Does Not Match Its Checksum"), _("Nothing written. %s may be damaged or altered. Download it again, or check that the checksum matches this image.").printf (image.name));
                     } else if (stopped || check_state == CheckState.READY) {
                         finish_error (_("Writing Stopped"), _("Nothing was written."));
                     } else {
@@ -1149,7 +1149,7 @@ namespace Singularity.Apps.DriveWriter {
             try {
                 yield client.release (target);
             } catch (Error e) {
-                fail_task (t, _("The Drive Is in Use"), _("A partition on the drive could not be unmounted. Close the files and apps that use it and try again.") + "\n" + clean_message (e));
+                fail_task (t, _("The Drive Is in Use"), _("A partition is still in use. Close the files and apps using it and try again.") + "\n" + clean_message (e));
                 return;
             }
             int fd;
@@ -1247,11 +1247,11 @@ namespace Singularity.Apps.DriveWriter {
         private void fail_with (DriveTask t, Error e) {
             var target = t.target;
             if (t.removed || (client != null && !client.present (target))) {
-                fail_task (t, _("The Drive Was Removed"), _("%s was disconnected while it was being written. Connect it again and write the image once more.").printf (target.title));
+                fail_task (t, _("The Drive Was Removed"), _("%s disconnected during writing. Reconnect it and write again.").printf (target.title));
             } else if (e is IOError.CANCELLED && t.phase == Phase.VERIFYING) {
-                fail_task (t, _("Check Stopped"), _("The image was written to %s, but it was not checked.").printf (target.title));
+                fail_task (t, _("Check Stopped"), _("Image written to %s, not verified.").printf (target.title));
             } else if (e is IOError.CANCELLED) {
-                fail_task (t, _("Writing Stopped"), _("%s is only partly written and will not work until it is written again or restored.").printf (target.title));
+                fail_task (t, _("Writing Stopped"), _("%s is partly written and unusable until written again or restored.").printf (target.title));
             } else if (e is WriteError.NO_SPACE) {
                 fail_task (t, _("The Image Does Not Fit"), _("%s is too small for %s. Use a larger drive.").printf (target.title, image.name));
             } else if (e is WriteError.MISMATCH || e is WriteError.SHORT_READ) {
@@ -1284,7 +1284,7 @@ namespace Singularity.Apps.DriveWriter {
                 result_page.icon_name = "dev.sinty.drivewriter";
                 result_page.title = _("Done");
                 string what = _("%s of %s were written to %s.").printf (Format.size (t.job.written), image.name, t.target.title);
-                if (t.verified) what += " " + _("The drive was checked and matches the image.");
+                if (t.verified) what += " " + _("Verified: the drive matches the image.");
                 if (check_state == CheckState.MATCH) what += " " + _("The image matched its checksum.");
                 result_page.description = what + "\n" + (t.ejected ? _("You can remove the drive now.") : _("Eject the drive before you remove it."));
             } else {
@@ -1303,7 +1303,7 @@ namespace Singularity.Apps.DriveWriter {
                 } else {
                     result_page.icon_name = good == 0 ? "dialog-error" : "dialog-warning";
                     result_page.title = good == 0 ? _("Writing Failed") : _("Some Drives Failed");
-                    result_page.description = _("%d of %d drives were written. Check the failed drives and try them again.").printf (good, tasks.size);
+                    result_page.description = _("%d of %d drives written. Retry the failed ones.").printf (good, tasks.size);
                 }
             }
             retry_button.visible = good < tasks.size;
@@ -1343,9 +1343,9 @@ namespace Singularity.Apps.DriveWriter {
             if (busy || target == null || !restore_bubble.sensitive) return;
             var kind = restore_kind ();
             string name = kind.normalize_label (label_row.text);
-            string layout = name != "" ? _("It will get one %s partition named %s, ready for files.").printf (kind.label (), name) : _("It will get one empty %s partition, ready for files.").printf (kind.label ());
+            string layout = name != "" ? _("Creates one %s partition named %s.").printf (kind.label (), name) : _("Creates one empty %s partition.").printf (kind.label ());
             var dlg = new ConfirmDialog (app, _("Erase %s?").printf (target.title), "drive-removable-media",
-                _("Everything on %s (%s, %s) will be permanently erased.").printf (target.title, Format.size (target.size), target.device) + " " + layout,
+                _("Erases %s (%s, %s).").printf (target.title, Format.size (target.size), target.device) + " " + layout,
                 _("Erase and Restore"), ConfirmDialog.ActionStyle.DESTRUCTIVE);
             dlg.transient_for = this;
             dlg.modal = true;
@@ -1378,7 +1378,7 @@ namespace Singularity.Apps.DriveWriter {
             Source.remove (spinner);
             if (failure != null) {
                 if (not_authorized (failure)) finish_error (_("Permission Denied"), _("Restoring %s was not allowed.").printf (target.title));
-                else if (client != null && !client.present (target)) finish_error (_("The Drive Was Removed"), _("%s was disconnected. Connect it again and restore it once more.").printf (target.title));
+                else if (client != null && !client.present (target)) finish_error (_("The Drive Was Removed"), _("%s disconnected. Reconnect it and restore again.").printf (target.title));
                 else finish_error (_("The Drive Could Not Be Restored"), clean_message (failure));
                 return;
             }
@@ -1386,8 +1386,8 @@ namespace Singularity.Apps.DriveWriter {
             result_page.icon_name = "drive-removable-media";
             result_page.title = _("The Drive Is Ready");
             result_page.description = name != ""
-                ? _("%s now has one %s partition named %s and can hold files again.").printf (target.title, kind.label (), name)
-                : _("%s now has one %s partition and can hold files again.").printf (target.title, kind.label ());
+                ? _("%s has one %s partition named %s.").printf (target.title, kind.label (), name)
+                : _("%s has one %s partition.").printf (target.title, kind.label ());
             retry_button.visible = false;
             again_button.visible = true;
             again_button.label = image != null ? _("Write Another Image") : _("Choose Image");

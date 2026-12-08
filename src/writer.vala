@@ -82,7 +82,7 @@ namespace Singularity.Apps.DriveWriter {
 
         public static void verify (int fd, string expected, uint64 length, Cancellable? cancel, Tick? tick) throws Error {
             string actual = read_back (fd, length, cancel, tick);
-            if (actual != expected) throw new WriteError.MISMATCH (_("The data on the drive does not match the image. The drive may be faulty."));
+            if (actual != expected) throw new WriteError.MISMATCH (_("Drive data differs from the image. The drive may be faulty."));
         }
     }
 

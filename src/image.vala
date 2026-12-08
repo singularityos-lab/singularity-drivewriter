@@ -100,7 +100,7 @@ namespace Singularity.Apps.DriveWriter {
 
         public void inspect () throws Error {
             string? path = file.get_path ();
-            if (path == null) throw new IOError.NOT_SUPPORTED (_("Only files on this computer can be written"));
+            if (path == null) throw new IOError.NOT_SUPPORTED (_("Only local files can be written"));
             var info = file.query_info (FileAttribute.STANDARD_SIZE + "," + FileAttribute.STANDARD_TYPE, FileQueryInfoFlags.NONE);
             if (info.get_file_type () == FileType.DIRECTORY) throw new IOError.IS_DIRECTORY (_("This is a folder, not an image file"));
             file_size = info.get_size ();
@@ -135,9 +135,9 @@ namespace Singularity.Apps.DriveWriter {
                     break;
             }
             if (kind == ImageKind.ZIP || kind == ImageKind.BZIP2) {
-                problem = _("Archives must be extracted first. Open the archive and choose the image inside it.");
+                problem = _("Extract the archive and choose the image inside it.");
             } else if (!kind.is_supported ()) {
-                problem = _("This compression cannot be read on this computer. Decompress the image first.");
+                problem = _("Unsupported compression. Decompress the image first.");
             }
         }
     }
