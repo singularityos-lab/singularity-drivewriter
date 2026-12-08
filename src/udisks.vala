@@ -376,7 +376,7 @@ namespace Singularity.Apps.DriveWriter {
                 Timeout.add (100, wait_for.callback);
                 yield;
             }
-            throw new IOError.TIMED_OUT (_("The drive did not get ready in time."));
+            throw new IOError.TIMED_OUT (_("The drive timed out."));
         }
 
         public async void restore (TargetDrive target, FileSystemKind kind, string label) throws Error {
