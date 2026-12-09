@@ -10,7 +10,7 @@ namespace Singularity.Apps.DriveWriter {
         private GLib.Settings gsettings;
 
         private static string legacy_path () {
-            return Path.build_filename (Environment.get_user_config_dir (), "singularity", "drivewriter.ini");
+            return GLib.Path.build_filename (Environment.get_user_config_dir (), "singularity", "drivewriter.ini");
         }
 
         public void load () {
@@ -163,10 +163,10 @@ namespace Singularity.Apps.DriveWriter {
             write_bubble = add_bubble_suggested (_("Write"), () => confirm_write ());
             restore_bubble = add_bubble_suggested (_("Restore"), () => confirm_restore ());
 
-            var drop = new DropTarget (typeof (Gdk.FileList), Gdk.DragAction.COPY);
+            var drop = new DropTarget (typeof (Sit.FileList), Sit.DragAction.COPY);
             drop.drop.connect ((value, x, y) => {
                 if (busy) return false;
-                var list = (Gdk.FileList) value.get_boxed ();
+                var list = (Sit.FileList) value.get_boxed ();
                 foreach (var file in list.get_files ()) {
                     if (image != null && is_checksum_name (file.get_basename () ?? "")) load_checksum_file (file);
                     else set_image (file);
