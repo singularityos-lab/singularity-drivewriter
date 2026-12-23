@@ -42,7 +42,7 @@ fn resolveImage(path String) Result<platform.File, values.Fault> {
     if path == "" return .Err(invalidArgument("give the path of the image file"))
     if strings.StartsWith(path, "file://") return .Ok(platform.FileForUri(path))
     if strings.StartsWith(path, "~/") return .Ok(platform.FileForPath(values.JoinPath([values.HomeDirectory(), cells.Substring(path, 2, -1)])))
-    if !strings.StartsWith(path, "/") return .Ok(platform.FileForPath(values.JoinPath([values.HomeDirectory(), path])))
+    if !strings.StartsWith(path, "/") return .Ok(platform.FileForPath(values.JoinPath([values.HomeDirectory(), strings.Copy(path)])))
     .Ok(platform.FileForPath(path))
 }
 
@@ -69,10 +69,10 @@ fn targetsFrom(client UDisksClient, args jsondoc.Object) Result<cells.List<Targe
     const seen = cells.Texts()
     const wanted = cells.Texts()
     if args.HasMember("drives") {
-        for entry in args.GetArrayMember("drives").GetElements().Items() { wanted.Add(cells.Strip(entry.GetString())) }
+        for entry in args.GetArrayMember("drives").GetElements().Items() { wanted.Add(cells.Strip(entry.Text())) }
     }
     const single = intentText(args, "drive")
-    if single != "" { wanted.Add(single) }
+    if single != "" { wanted.Add($single) }
     for name in wanted.Items() {
         const drive = findTarget(client, name) else fault { return .Err(fault) }
         if seen.Contains(drive.IdValue()) continue
@@ -100,10 +100,8 @@ fn member(b jsondoc.Builder, name String, value String) void {
 }
 
 fn placeOf(file platform.File) String {
-    match file.GetPath() {
-        Some($path): path
-        None: file.GetUri()
-    }
+    const path = file.GetPath() else { return file.GetUri() }
+    path
 }
 
 fn imageEntry(b jsondoc.Builder, writer WriterWindow) void {
@@ -114,7 +112,7 @@ fn imageEntry(b jsondoc.Builder, writer WriterWindow) void {
     member(b, "kind", image.Kind().Describe())
     member(b, "file_size", FormatSize(image.FileSize()))
     if image.Kind().IsCompressed() {
-        member(b, "written_size", if image.ImageSize() >= 0 { FormatSize(u64.From(image.ImageSize())) } else { "known only while writing" })
+        member(b, "written_size", if image.ImageSize() >= 0 { FormatSize(values.UlongOfI64(image.ImageSize())) } else { "known only while writing" })
     }
     match image.Problem() {
         Some(problem): { member(b, "problem", problem) }

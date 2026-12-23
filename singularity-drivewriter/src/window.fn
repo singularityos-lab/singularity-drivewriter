@@ -377,6 +377,15 @@ struct writerWindowData {
     launcherFraction f64
 }
 
+/// Shows the icon of a file, or the one of an optical disc when its kind is not known.
+fn showImageIcon(icon sit.Image, path String) void {
+    const found = gio.FileQueryContentInfo(path) else {
+        icon.SetFromIconName(sinty.LargeIconName("media-optical-symbolic"))
+        return
+    }
+    icon.SetFromGicon(gio.ContentTypeGetIcon(found.Content))
+}
+
 struct WriterWindow implements cells.Handle<WriterWindow> {
     native Option<sinty.AppWindow>
     cell cells.Cell<writerWindowData>
@@ -645,7 +654,7 @@ struct WriterWindow implements cells.Handle<WriterWindow> {
 
     fn BuildWelcome(self) sit.WidgetRef {
         const wp = sinty.NewWelcomePage("", "", "")
-        wp.SetAppIconName("dev.sinty.drivewriter")
+        wp.SetIconName("dev.sinty.drivewriter")
         wp.SetTitle(tr("Drive Writer"))
         wp.SetSubtitle(tr("Write a disk image to a USB drive or memory card, ready to start a computer from it"))
         const owner = self.Clone()
@@ -656,7 +665,7 @@ struct WriterWindow implements cells.Handle<WriterWindow> {
         wp.AddAction("drive-removable-media", tr("Restore a Drive"), tr("Erase a drive that holds an image and make it usable for files again"), fn() void capture($owner2) {
             owner2.ShowRestore()
         })
-        return wp.AsWidget()
+        return wp.Root.AsWidget()
     }
 
     fn BuildSetup(self) sit.WidgetRef {
@@ -950,7 +959,7 @@ struct WriterWindow implements cells.Handle<WriterWindow> {
         buttons.Append(self.AgainButton())
         content.Append(buttons)
         self.ResultPage().SetChild(.Some(content.AsWidget()))
-        return self.ResultPage().AsWidget()
+        return self.ResultPage().Root.AsWidget()
     }
 
     fn ConnectUdisks(self) void {
@@ -1048,10 +1057,7 @@ struct WriterWindow implements cells.Handle<WriterWindow> {
         const file = info.File()
         self.SetImage(info.Clone())
         const icon = self.ImageIcon()
-        match gio.FileQueryContentInfo(cells.OrEmpty(file.GetPath())) {
-            Some($found): { icon.SetFromGicon(found.Icon) }
-            None: { icon.SetFromIconName(sinty.LargeIconName("media-optical-symbolic")) }
-        }
+        showImageIcon(icon, cells.OrEmpty(file.GetPath()))
         self.ImageName().SetLabel(info.Name())
         self.ImageDetail().SetLabel(WriterWindowDescribeImage(info))
         self.ImageProblem().SetLabel(cells.Or(info.Problem(), ""))
@@ -1638,7 +1644,7 @@ struct WriterWindow implements cells.Handle<WriterWindow> {
         var dlg Option<sinty.ConfirmDialog> = .None
         if targets.Size() == 1 {
             const target = targets.At(0)
-            dlg = .Some(sinty.NewApplicationConfirmDialog(self.App().Native(), i18n.Fill1(tr("Erase %s?"), target.Title()), "drive-removable-media", i18n.Fill(tr("Erases %s (%s, %s) and writes %s."), values.TextList([target.Title(), FormatSize(target.Size()), target.Device(), self.Image().Name()])), tr("Erase and Write"), sinty.ConfirmActionStyle.Destructive))
+            dlg = .Some(sinty.NewApplicationConfirmDialog(self.App().Native(), i18n.Fill1(tr("Erase %s?"), target.Title()), "drive-removable-media", i18n.Fill(tr("Erases %s (%s, %s) and writes %s."), values.PlainTexts(cells.TextsOf([target.Title(), FormatSize(target.Size()), target.Device(), self.Image().Name()]))), tr("Erase and Write"), sinty.ConfirmActionStyle.Destructive))
         } else {
             var names = cells.Texts()
             for t in targets.Items() {
@@ -2239,41 +2245,41 @@ struct WriterWindow implements cells.Handle<WriterWindow> {
     fn InstallActions(self) void {
         const closeAction = sit.NewSimpleAction("close", .None)
         const owner = self.Clone()
-        const chosen = fn(parameter appcore.Variant) void capture($owner) {
+        const chosen = fn() void capture($owner) {
             owner.base().Window.Close()
         }
-        discard closeAction.OnActivate(fn(value Option<gvariant.Variant>) void capture($chosen) { chosen(appcore.VariantFrom(value)) })
+        discard closeAction.OnActivate(fn(_value Option<gvariant.Variant>) void capture($chosen) { chosen() })
         values.Must(self.base().Window.AsApplicationWindow()).AddAction(closeAction)
         const open = sit.NewSimpleAction("open", .None)
         const owner2 = self.Clone()
-        const chosen2 = fn(parameter appcore.Variant) void capture($owner2) {
+        const chosen2 = fn() void capture($owner2) {
             owner2.ChooseImage()
         }
-        discard open.OnActivate(fn(value Option<gvariant.Variant>) void capture($chosen2) { chosen2(appcore.VariantFrom(value)) })
+        discard open.OnActivate(fn(_value Option<gvariant.Variant>) void capture($chosen2) { chosen2() })
         values.Must(self.base().Window.AsApplicationWindow()).AddAction(open)
         const write = sit.NewSimpleAction("write", .None)
         const owner3 = self.Clone()
-        const chosen3 = fn(parameter appcore.Variant) void capture($owner3) {
+        const chosen3 = fn() void capture($owner3) {
             if owner3.Stack().GetVisibleChildName() == "setup" && owner3.WriteBubble().GetSensitive() {
                 owner3.ConfirmWrite()
             }
         }
-        discard write.OnActivate(fn(value Option<gvariant.Variant>) void capture($chosen3) { chosen3(appcore.VariantFrom(value)) })
+        discard write.OnActivate(fn(_value Option<gvariant.Variant>) void capture($chosen3) { chosen3() })
         values.Must(self.base().Window.AsApplicationWindow()).AddAction(write)
         const cancel = sit.NewSimpleAction("cancel", .None)
         const owner4 = self.Clone()
-        const chosen4 = fn(parameter appcore.Variant) void capture($owner4) {
+        const chosen4 = fn() void capture($owner4) {
             owner4.ConfirmCancel()
         }
-        discard cancel.OnActivate(fn(value Option<gvariant.Variant>) void capture($chosen4) { chosen4(appcore.VariantFrom(value)) })
+        discard cancel.OnActivate(fn(_value Option<gvariant.Variant>) void capture($chosen4) { chosen4() })
         values.Must(self.base().Window.AsApplicationWindow()).AddAction(cancel)
         const verify = sit.NewSimpleActionStateful("verify", .None, appcore.VariantBoolean(self.Settings().Verify()).Value())
         const owner5 = self.Clone()
-        const chosen5 = fn(parameter appcore.Variant) void capture($owner5, verify) {
+        const chosen5 = fn() void capture($owner5, verify) {
             owner5.Settings().SetVerify(!owner5.Settings().Verify())
             verify.SetState(appcore.VariantBoolean(owner5.Settings().Verify()).Value())
         }
-        discard verify.OnActivate(fn(value Option<gvariant.Variant>) void capture($chosen5) { chosen5(appcore.VariantFrom(value)) })
+        discard verify.OnActivate(fn(_value Option<gvariant.Variant>) void capture($chosen5) { chosen5() })
         const owner6 = self.Clone()
         discard self.Settings().OnNotify("verify", fn() void capture(verify, $owner6) {
             verify.SetState(appcore.VariantBoolean(owner6.Settings().Verify()).Value())
@@ -2281,25 +2287,25 @@ struct WriterWindow implements cells.Handle<WriterWindow> {
         values.Must(self.base().Window.AsApplicationWindow()).AddAction(verify)
         const refresh = sit.NewSimpleAction("refresh", .None)
         const owner7 = self.Clone()
-        const chosen6 = fn(parameter appcore.Variant) void capture($owner7) {
+        const chosen6 = fn() void capture($owner7) {
             if owner7.Busy() return
             owner7.RebuildDrives()
             owner7.RebuildRestore()
         }
-        discard refresh.OnActivate(fn(value Option<gvariant.Variant>) void capture($chosen6) { chosen6(appcore.VariantFrom(value)) })
+        discard refresh.OnActivate(fn(_value Option<gvariant.Variant>) void capture($chosen6) { chosen6() })
         values.Must(self.base().Window.AsApplicationWindow()).AddAction(refresh)
         const checksum = sit.NewSimpleAction("open-checksum", .None)
         const owner8 = self.Clone()
-        const chosen7 = fn(parameter appcore.Variant) void capture($owner8) {
+        const chosen7 = fn() void capture($owner8) {
             if owner8.Stack().GetVisibleChildName() == "setup" {
                 owner8.ChooseChecksum()
             }
         }
-        discard checksum.OnActivate(fn(value Option<gvariant.Variant>) void capture($chosen7) { chosen7(appcore.VariantFrom(value)) })
+        discard checksum.OnActivate(fn(_value Option<gvariant.Variant>) void capture($chosen7) { chosen7() })
         values.Must(self.base().Window.AsApplicationWindow()).AddAction(checksum)
         const check = sit.NewSimpleAction("check-image", .None)
         const owner10 = self.Clone()
-        const chosen8 = fn(parameter appcore.Variant) void capture($owner10) {
+        const chosen8 = fn() void capture($owner10) {
             if owner10.Stack().GetVisibleChildName() == "setup" {
                 const owner9 = owner10.Clone()
                 fibers.Start(fn() void capture($owner9) {
@@ -2307,18 +2313,18 @@ struct WriterWindow implements cells.Handle<WriterWindow> {
                 })
             }
         }
-        discard check.OnActivate(fn(value Option<gvariant.Variant>) void capture($chosen8) { chosen8(appcore.VariantFrom(value)) })
+        discard check.OnActivate(fn(_value Option<gvariant.Variant>) void capture($chosen8) { chosen8() })
         values.Must(self.base().Window.AsApplicationWindow()).AddAction(check)
         const restore = sit.NewSimpleAction("restore", .None)
         const owner11 = self.Clone()
-        const chosen9 = fn(parameter appcore.Variant) void capture($owner11) {
+        const chosen9 = fn() void capture($owner11) {
             owner11.ShowRestore()
         }
-        discard restore.OnActivate(fn(value Option<gvariant.Variant>) void capture($chosen9) { chosen9(appcore.VariantFrom(value)) })
+        discard restore.OnActivate(fn(_value Option<gvariant.Variant>) void capture($chosen9) { chosen9() })
         values.Must(self.base().Window.AsApplicationWindow()).AddAction(restore)
         const selectAll = sit.NewSimpleAction("select-all", .None)
         const owner12 = self.Clone()
-        const chosen10 = fn(parameter appcore.Variant) void capture($owner12) {
+        const chosen10 = fn() void capture($owner12) {
             if owner12.Busy() || owner12.Stack().GetVisibleChildName() != "setup" return
             for d in owner12.Drives().Items() {
                 match owner12.Checks().Get(d.IdValue()) {
@@ -2329,7 +2335,7 @@ struct WriterWindow implements cells.Handle<WriterWindow> {
                 }
             }
         }
-        discard selectAll.OnActivate(fn(value Option<gvariant.Variant>) void capture($chosen10) { chosen10(appcore.VariantFrom(value)) })
+        discard selectAll.OnActivate(fn(_value Option<gvariant.Variant>) void capture($chosen10) { chosen10() })
         values.Must(self.base().Window.AsApplicationWindow()).AddAction(selectAll)
     }
 
@@ -2678,8 +2684,7 @@ fn NewWriterWindow(app DriveWriterApp) WriterWindow {
     const owner3 = made.Clone()
     discard drop.OnDrop(fn(valueValue sit.ContentValue, x f64, y f64) bool capture($owner3) {
         if owner3.Busy() return false
-        const list = valueValue
-        for file in appcore.FilesOf(list).Items() {
+        for file in appcore.FilesOf(valueValue).Items() {
             if !owner3.Image().IsNull() && WriterWindowIsChecksumName(cells.Or(file.GetBasename(), "")) {
                 owner3.LoadChecksumFile(file)
             } else {

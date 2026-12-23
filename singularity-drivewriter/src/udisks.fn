@@ -180,7 +180,7 @@ fn NewTargetDrive() TargetDrive {
 }
 
 /// The drives UDisks2 knows, and what this application does with them.
-struct UDisksClient implements cells.Handle<UDisksClient> {
+struct UDisksClient {
     base disks.UDisksClient
 
     fn Clone(self) UDisksClient { UDisksClient { base = self.base.Clone() } }

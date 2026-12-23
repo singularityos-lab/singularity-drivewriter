@@ -7,7 +7,7 @@ import texts
 
 extern c fn meterNewNative() u64 as sinty_dw_meter_new
 extern c fn meterReleaseNative(handle u64) void as sinty_dw_meter_release
-extern c fn meterSetNative(handle u64, bytes u64, position u64) void as sinty_dw_meter_set
+extern c fn meterSetNative(handle u64, moved u64, position u64) void as sinty_dw_meter_set
 extern c fn meterBytesNative(handle u64) u64 as sinty_dw_meter_bytes
 extern c fn meterPositionNative(handle u64) u64 as sinty_dw_meter_position
 extern c fn bufferNative(size u64) u64 as sinty_dw_buffer
@@ -29,7 +29,7 @@ extern c fn openNative(path *const u8, code *i32) i32 as sinty_dw_open
 extern c fn closeNative(descriptor i32) void as sinty_dw_close
 extern c fn availableNative(kind i32) i32 as dw_decoder_available
 extern c fn xzSizeNative(descriptor i32) i64 as dw_xz_uncompressed_size
-extern c fn textLengthNative(pointer *const u8) u64 as strlen
+extern c fn textLengthNative(pointer *const u8) usize as strlen
 extern c fn zstdSizeNative(descriptor i32) i64 as sinty_dw_zstd_size
 
 fn decodeXz() i32 { 1 }
@@ -55,9 +55,9 @@ fn releaseMeter(handle u64) void {
     unsafe { meterReleaseNative(handle) }
 }
 
-fn setMeter(handle u64, bytes u64, position u64) void {
+fn setMeter(handle u64, moved u64, position u64) void {
     // SAFETY: the counters are atomic; a missing handle is ignored.
-    unsafe { meterSetNative(handle, bytes, position) }
+    unsafe { meterSetNative(handle, moved, position) }
 }
 
 fn meterBytes(handle u64) u64 {
@@ -216,7 +216,7 @@ fn zstdImageSize(path String) i64 {
 fn copyText(pointer *const u8) String {
     // SAFETY: the callers hand over texts that end with a NUL and outlive the call.
     unsafe {
-        const copied = bytes.CopyFromRaw(pointer, textLengthNative(pointer)) else { return "" }
+        const copied = bytes.CopyFromRaw(pointer, u64.From(textLengthNative(pointer))) else { return "" }
         const value = copied.Text() else { return "" }
         return strings.Copy(value)
     }

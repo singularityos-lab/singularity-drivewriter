@@ -39,14 +39,13 @@ methods ImageKind {
     }
 
     fn IsSupported(self) bool {
-        if self == ImageKind.Xz {
-            return decoderAvailable(decodeXz())
+        match self {
+            Xz: decoderAvailable(decodeXz())
+            Zstd: decoderAvailable(decodeZstd())
+            Bzip2: false
+            Zip: false
+            _: true
         }
-        if self == ImageKind.Zstd {
-            return decoderAvailable(decodeZstd())
-        }
-        if self == ImageKind.Bzip2 || self == ImageKind.Zip return false
-        return true
     }
 
     fn Describe(self) String {
