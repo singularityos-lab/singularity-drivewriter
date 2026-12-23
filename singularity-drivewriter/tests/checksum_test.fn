@@ -1,0 +1,162 @@
+package main
+
+import sinty.cells
+import sinty.platform
+import sinty.streams
+import sinty.values
+import sit.gio as gio
+import std.text as strings
+
+fn isoHash() String { "5f2b4a9c1e0d3b7a6c8e9f0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e" }
+fn otherHash() String { "0000000000000000000000000000000000000000000000000000000000000001" }
+
+fn testFolder() String {
+    const folder = gio.BuildFilename(gio.GetTmpDir(), "drivewriter-sums-" + gio.UuidStringRandom())
+    expect(values.MakeDirectories(folder) == 0)
+    folder
+}
+
+fn put(folder String, name String, content String) void {
+    const saved = values.WriteFile(folder + "/" + name, values.OctetsOfText(content)) else fault { panic(fault.Message) }
+    discard saved
+}
+
+fn wipe(folder String, names cells.List<String>) void {
+    for name in names.Items() { discard values.RemoveFile(folder + "/" + name) }
+    discard values.RemoveFile(folder)
+}
+
+fn parsed(content String) ChecksumList { ChecksumListParse(content) else fault { panic(fault.Message) } }
+
+fn cleaned(content String, expected String) bool {
+    match ChecksumListCleanHash(content) {
+        Some(found): strings.Equal(found, expected)
+        None: false
+    }
+}
+
+fn listed(list ChecksumList, name String, expected String) bool {
+    match list.Lookup(name) {
+        Some(found): strings.Equal(found, expected)
+        None: false
+    }
+}
+
+test "a hash is read from what people paste" {
+    expect(cleaned("  " + values.Up(isoHash()) + "\n", isoHash()))
+    expect(cleaned("sha256:" + isoHash(), isoHash()))
+    expect(cleaned("SHA-256: " + isoHash(), isoHash()))
+    expect(ChecksumListCleanHash(cells.Substring(isoHash(), 1, -1)).IsNone())
+    expect(ChecksumListCleanHash(cells.Substring(isoHash(), 1, -1) + "g").IsNone())
+    expect(ChecksumListCleanHash("md5:" + isoHash()).IsNone())
+    var long = "aaaaaaaa"
+    while cells.Length(long) < 128 { long = long + long }
+    expect(cleaned(long, long))
+    expect(ChecksumListKindFor(long) == platform.ChecksumType.Sha512)
+    expect(ChecksumListKindFor(isoHash()) == platform.ChecksumType.Sha256)
+}
+
+test "lists of checksums are read in every form" {
+    const gnu = parsed("# comment\n" + isoHash() + "  distro-1.0-amd64.iso\n" + otherHash() + " *other.img\n")
+    expect(gnu.Size() == 2)
+    expect(listed(gnu, "distro-1.0-amd64.iso", isoHash()))
+    expect(listed(gnu, "other.img", otherHash()))
+    expect(listed(gnu, "DISTRO-1.0-AMD64.ISO", isoHash()))
+    expect(gnu.Lookup("missing.iso").IsNone())
+
+    const bsd = parsed("# Fedora style\nSHA256 (Fedora-Live-x86_64.iso) = " + values.Up(isoHash()) + "\nSHA256 (other.iso) = " + otherHash() + "\n")
+    expect(listed(bsd, "Fedora-Live-x86_64.iso", isoHash()))
+
+    const signed = parsed("-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA256\n\n" + isoHash() + "  ./images/sub/distro.iso\n-----BEGIN PGP SIGNATURE-----\niQIzBAEBCAAdFiEE\n-----END PGP SIGNATURE-----\n")
+    expect(signed.Size() == 1 && listed(signed, "distro.iso", isoHash()))
+
+    expect(listed(parsed(isoHash() + "\n"), "anything.iso", isoHash()))
+    expect(listed(parsed(isoHash() + "  \n"), "x.img", isoHash()))
+    expect(listed(parsed(isoHash() + " *C:\\Downloads\\win.iso\r\n"), "win.iso", isoHash()))
+
+    const expected = gnu.ExpectedFor("distro-1.0-amd64.iso", "SHA256SUMS") else fault { panic(fault.Message) }
+    expect(expected.Hex() == isoHash() && expected.Source() == "SHA256SUMS" && expected.Algorithm() == "SHA-256")
+    expect(expected.Matches(values.Up(isoHash())) && !expected.Matches(otherHash()))
+    match gnu.ExpectedFor("nope.iso", "SHA256SUMS") {
+        Ok(_): { panic("unlisted image accepted") }
+        Err(fault): { expect(fault.Matches("Singularity.Apps.DriveWriter.ChecksumError.NOT_LISTED")) }
+    }
+    for junk in cells.TextsOf(["", "hello world", "1234 file.iso", "<html>not a list</html>"]).Items() {
+        match ChecksumListParse(junk) {
+            Ok(_): { panic("junk accepted: " + junk) }
+            Err(fault): { expect(fault.Matches("Singularity.Apps.DriveWriter.ChecksumError.INVALID")) }
+        }
+    }
+}
+
+fn isFrom(found ExpectedHash, hex String, source String) bool { !found.IsNull() && found.Hex() == hex && found.Source() == source }
+
+test "a checksum next to the image is found" {
+    const folder = testFolder()
+    put(folder, "distro.iso", "image bytes")
+    const image = platform.FileForPath(folder + "/distro.iso")
+    expect(SidecarFind(image).IsNull())
+
+    put(folder, "SHA256SUMS", otherHash() + "  unrelated.iso\n")
+    expect(SidecarFind(image).IsNull())
+
+    put(folder, "Distro-1.0-x86_64-CHECKSUM", "SHA256 (distro.iso) = " + isoHash() + "\n")
+    expect(isFrom(SidecarFind(image), isoHash(), "Distro-1.0-x86_64-CHECKSUM"))
+
+    put(folder, "SHA256SUMS", otherHash() + "  unrelated.iso\n" + otherHash() + "  distro.iso\n")
+    expect(isFrom(SidecarFind(image), otherHash(), "SHA256SUMS"))
+
+    put(folder, "distro.iso.sha256", isoHash() + "\n")
+    expect(isFrom(SidecarFind(image), isoHash(), "distro.iso.sha256"))
+    wipe(folder, cells.TextsOf(["distro.iso", "SHA256SUMS", "Distro-1.0-x86_64-CHECKSUM", "distro.iso.sha256"]))
+}
+
+test "a file is hashed on a worker and can be stopped" {
+    const folder = testFolder()
+    const data = values.NewOctets(CopierBuffer() + 12345)
+    var at = 0
+    while at < data.Size() {
+        data.Set(at, values.ByteOfI64(i64.From(at * 31 + 7)))
+        at += 1
+    }
+    const path = folder + "/payload.img"
+    const saved = values.WriteFile(path, data) else fault { panic(fault.Message) }
+    discard saved
+    const size = values.UlongOfI32(data.Size())
+    const job = NewHashJob()
+    const got = job.Run(platform.FileForPath(path), .Sha256) else fault { panic(fault.Message) }
+    expect(got == platform.ComputeForOctets(.Sha256, data))
+    expect(job.Total() == size && job.Progress() == size)
+
+    const stopped = NewHashJob()
+    stopped.Cancellable().Cancel()
+    match stopped.Run(platform.FileForPath(path), .Sha256) {
+        Ok(_): { panic("a stopped job gave a hash") }
+        Err(fault): { expect(fault.Matches("GLib.IOError.CANCELLED")) }
+    }
+
+    var code i32 = 0
+    const source = ImageSource { handle = sourceOpen(openToRead(path, &code), 0) gzip = false }
+    const wide = HashJobHashStream(source, .Sha512, streams.NewCancellable(), fn(bytes u64) void { discard bytes })
+    source.Close()
+    expect(wide.hash == platform.ComputeForOctets(.Sha512, data))
+    wipe(folder, cells.TextsOf(["payload.img"]))
+}
+
+test "the names of restored drives are checked" {
+    const fat = FileSystemKind.Fat32
+    const exfat = FileSystemKind.Exfat
+    expect(fat.CheckLabel("USB DRIVE").IsNone())
+    expect(fat.CheckLabel("").IsNone())
+    expect(fat.CheckLabel("TWELVE CHARS").IsSome())
+    expect(fat.CheckLabel("A.B").IsSome())
+    expect(fat.CheckLabel("ÜBER").IsSome())
+    expect(fat.NormalizeLabel(" backup ") == "BACKUP")
+    expect(exfat.CheckLabel("Fifteen chars!!").IsNone())
+    expect(exfat.CheckLabel("Sixteen chars!!!").IsSome())
+    expect(exfat.CheckLabel("a:b").IsSome())
+    expect(exfat.CheckLabel("Über Stick").IsNone())
+    expect(exfat.NormalizeLabel(" Photos ") == "Photos")
+    expect(fat.UdisksType() == "vfat" && fat.MbrType() == "0x0c")
+    expect(exfat.UdisksType() == "exfat" && exfat.MbrType() == "0x07")
+}

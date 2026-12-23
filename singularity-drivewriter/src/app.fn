@@ -12,7 +12,7 @@ import std.text as strings
 import texts
 
 /// The Drive Writer application, shared by its windows.
-struct DriveWriterApp implements cells.Handle<DriveWriterApp> {
+struct DriveWriterApp {
     host Option<sinty.AppHost>
 
     fn Clone(self) DriveWriterApp { DriveWriterApp { host = self.host } }
@@ -39,7 +39,7 @@ struct DriveWriterApp implements cells.Handle<DriveWriterApp> {
     fn ShowWindow(self) void {
         const shown = match self.Native().GetActiveWindow() {
             Some(active): active
-            None: NewWriterWindow(self).base().Window
+            None: NewWriterWindow(self.Clone()).base().Window
         }
         shown.Present()
         if !restorePending() return
@@ -253,7 +253,7 @@ struct writerState implements sinty.AppState<writerState> {
             const found = WriterWindowOf(.Some(window))
             if !found.IsNull() && found.IsUnused() { writer = found.Clone() }
         }
-        if writer.IsNull() { writer = NewWriterWindow(self.app) }
+        if writer.IsNull() { writer = NewWriterWindow(self.app.Clone()) }
         writer.RestoreMigration(appcore.VariantFromSinty(data))
         .Some(writer.base().Window)
     }
@@ -261,9 +261,9 @@ struct writerState implements sinty.AppState<writerState> {
 
 /// The windows of an application, copied so they can close while they are walked.
 fn windowsOf(application sit.Application) cells.List<sit.Window> {
-    const found = application.GetWindows()
-    const each = cells.NewList<sit.Window>(fn(value sit.Window) sit.Window { value }, fn(left sit.Window, right sit.Window) bool { left.Same(right) })
-    for at in range(0, found.Len()) {
+    var found = application.GetWindows()
+    const each = cells.NewList<sit.Window>(fn(value sit.Window) sit.Window { value }, fn(left sit.Window, right sit.Window) bool { windowKey(left) == windowKey(right) })
+    for at in range(0, found.Len(), 1) {
         const taken = found.At(at, fn(value sit.Window) sit.Window { value }) else { break }
         each.Add(taken)
     }

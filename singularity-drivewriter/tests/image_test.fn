@@ -1,0 +1,266 @@
+package main
+
+import sinty.cells
+import sinty.platform
+import sinty.streams
+import sinty.values
+import sit.gio as gio
+import std.env
+import std.text as strings
+import texts
+
+extern c fn testOpen(path *const u8, flags i32, mode u32) i32 as open
+
+fn payloadSize() i32 { 300000 }
+
+fn payload(count i32) values.Octets {
+    const data = values.NewOctets(count)
+    var at = 0
+    while at < count {
+        data.Set(at, values.ByteOfI64(i64.From(at * 7 + at / 251)))
+        at += 1
+    }
+    data
+}
+
+fn fixture(name String) String {
+    const folder = env.Get("DRIVEWRITER_FIXTURES") else { return "tests/fixtures/" + name }
+    folder + "/" + name
+}
+
+fn temporaryPath(name String) String { gio.BuildFilename(gio.GetTmpDir(), "drivewriter-" + gio.UuidStringRandom() + "-" + name) }
+
+fn save(path String, data values.Octets) void {
+    const saved = values.WriteFile(path, data) else fault { panic(fault.Message) }
+    discard saved
+}
+
+fn load(path String) values.Octets { values.ReadFile(path) else fault { panic(fault.Message) } }
+
+fn openWith(path String, flags i32) i32 {
+    const at = texts.NewCText(path)
+    // SAFETY: the text lives across the call.
+    unsafe { return testOpen(at.Pointer(), flags, 384) }
+}
+
+/// Opens a new file to write and read back.
+fn openTarget(path String) i32 { openWith(path, 578) }
+
+fn inspected(path String) ImageInfo {
+    const info = NewImageInfo(platform.FileForPath(path))
+    const done = info.Inspect() else fault { panic(path + ": " + fault.Message) }
+    discard done
+    info
+}
+
+fn sourceOf(info ImageInfo) ImageSource { NewImageSource(info) else fault { panic(fault.Message) } }
+
+/// Copies bytes to a descriptor through a file, as a stream over memory would.
+fn copyBytes(data values.Octets, fd i32, cancel streams.Cancellable, tick fn(u64) void) copyAnswer {
+    const path = temporaryPath("source.img")
+    save(path, data)
+    var code i32 = 0
+    const from = openToRead(path, &code)
+    expect(from >= 0)
+    const source = ImageSource { handle = sourceOpen(from, 0) gzip = false }
+    const answer = CopierWriteStream(source, fd, cancel, tick)
+    source.Close()
+    discard values.RemoveFile(path)
+    answer
+}
+
+fn noTick(bytes u64) void { discard bytes }
+
+fn idle() streams.Cancellable { streams.NewCancellable() }
+
+test "the kind of an image is told from its first bytes" {
+    const head = values.NewOctets(ImageInfoHeadSize())
+    expect(ImageInfoDetect(head, "x.img") == ImageKind.Raw)
+    expect(ImageInfoDetect(head, "x.dat") == ImageKind.Unknown)
+    head.Set(510, 85)
+    head.Set(511, 170)
+    expect(ImageInfoDetect(head, "x.dat") == ImageKind.Disk)
+    head.Write(32769, values.OctetsOfText("CD001"), 0, 5)
+    expect(ImageInfoDetect(head, "hybrid.iso") == ImageKind.Iso)
+    const gpt = values.NewOctets(1024)
+    gpt.Write(512, values.OctetsOfText("EFI PART"), 0, 8)
+    expect(ImageInfoDetect(gpt, "disk") == ImageKind.Disk)
+    expect(ImageInfoDetect(values.OctetsOfInts([253, 55, 122, 88, 90, 0, 1]), "a.iso") == ImageKind.Xz)
+    expect(ImageInfoDetect(values.OctetsOfInts([31, 139, 8]), "a") == ImageKind.Gzip)
+    expect(ImageInfoDetect(values.OctetsOfInts([40, 181, 47, 253]), "a") == ImageKind.Zstd)
+    expect(ImageInfoDetect(values.OctetsOfText("BZh9"), "a.img.bz2") == ImageKind.Bzip2)
+    expect(ImageInfoDetect(values.OctetsOfInts([80, 75, 3, 4]), "a.zip") == ImageKind.Zip)
+    expect(ImageInfoDetect(values.OctetsOfInts([31]), "short.gz") == ImageKind.Unknown)
+    expect(ImageInfoDetect(values.NewOctets(0), "empty.ISO") == ImageKind.Raw)
+    expect(!ImageKind.Zip.IsSupported() && !ImageKind.Bzip2.IsSupported())
+    expect(ImageKind.Gzip.IsSupported() && ImageKind.Raw.IsSupported())
+}
+
+test "an image tells its size and its problem" {
+    const expected = i64.From(payloadSize())
+    const xz = inspected(fixture("payload.img.xz"))
+    expect(xz.Kind() == ImageKind.Xz)
+    expect(xz.Problem().IsNone())
+    expect(xz.ImageSize() == expected)
+    const several = inspected(fixture("multi.img.xz"))
+    expect(several.Kind() == ImageKind.Xz && several.ImageSize() == -1)
+    const zst = inspected(fixture("payload.img.zst"))
+    expect(zst.Kind() == ImageKind.Zstd && zst.ImageSize() == expected)
+    const unsized = inspected(fixture("payload-nosize.img.zst"))
+    expect(unsized.ImageSize() == -1)
+    expect(unsized.Fits(10) == Fit.Unknown)
+    const gz = inspected(fixture("payload.img.gz"))
+    expect(gz.Kind() == ImageKind.Gzip && gz.ImageSize() == -1)
+
+    const rawPath = temporaryPath("raw.img")
+    save(rawPath, payload(4096))
+    const plain = inspected(rawPath)
+    expect(plain.Kind() == ImageKind.Raw && plain.ImageSize() == 4096 && plain.FileSize() == 4096)
+    expect(plain.Fits(4096) == Fit.Fits && plain.Fits(4095) == Fit.TooLarge)
+    discard values.RemoveFile(rawPath)
+
+    const emptyPath = temporaryPath("empty.iso")
+    save(emptyPath, values.NewOctets(0))
+    expect(inspected(emptyPath).Problem().IsSome())
+    discard values.RemoveFile(emptyPath)
+
+    const zipPath = temporaryPath("image.zip")
+    save(zipPath, values.OctetsOfInts([80, 75, 3, 4, 0, 0]))
+    const zip = inspected(zipPath)
+    expect(zip.Kind() == ImageKind.Zip && zip.Problem().IsSome())
+    discard values.RemoveFile(zipPath)
+}
+
+test "an image is compared with the size of a drive" {
+    expect(ImageInfoCheckFit(-1, 1000) == Fit.Unknown)
+    expect(ImageInfoCheckFit(0, 0) == Fit.Fits)
+    expect(ImageInfoCheckFit(1000, 1000) == Fit.Fits)
+    expect(ImageInfoCheckFit(1001, 1000) == Fit.TooLarge)
+    const large i64 = 4294967296
+    expect(ImageInfoCheckFit(large, 4000000000) == Fit.TooLarge)
+    expect(ImageInfoCheckFit(large, 8000000000) == Fit.Fits)
+}
+
+test "compressed images give the bytes they hold" {
+    const expected = payload(payloadSize())
+    for name in cells.TextsOf(["payload.img.xz", "multi.img.xz", "payload.img.gz", "payload.img.zst", "payload-nosize.img.zst"]).Items() {
+        const info = inspected(fixture(name))
+        const source = sourceOf(info)
+        const target = temporaryPath("plain.bin")
+        const fd = openTarget(target)
+        expect(fd >= 0)
+        const answer = CopierWriteStream(source, fd, idle(), noTick)
+        expect(answer.trouble == copyTrouble.None)
+        expect(source.Position() == info.FileSize())
+        source.Close()
+        closeDescriptor(fd)
+        expect(load(target).Equal(expected))
+        discard values.RemoveFile(target)
+    }
+}
+
+test "an image that was cut short is refused" {
+    for name in cells.TextsOf(["truncated.img.xz", "truncated.img.zst"]).Items() {
+        const info = inspected(fixture(name))
+        if strings.EndsWith(name, ".xz") { expect(info.ImageSize() == -1) }
+        const source = sourceOf(info)
+        const target = temporaryPath("cut.bin")
+        const fd = openTarget(target)
+        const answer = CopierWriteStream(source, fd, idle(), noTick)
+        source.Close()
+        closeDescriptor(fd)
+        discard values.RemoveFile(target)
+        expect(answer.Fault().Matches("GLib.IOError.INVALID_DATA"))
+    }
+}
+
+test "a copy is read back and compared" {
+    const data = payload(CopierBuffer() * 2 + 12345)
+    const target = temporaryPath("target.bin")
+    const fd = openTarget(target)
+    expect(fd >= 0)
+    const ticks = values.NewIntVar(0)
+    const copied = copyBytes(data, fd, idle(), fn(bytes u64) void capture(ticks) {
+        discard bytes
+        ticks.Set(ticks.Get() + 1)
+    })
+    expect(copied.trouble == copyTrouble.None)
+    expect(copied.written == values.UlongOfI32(data.Size()))
+    expect(ticks.Get() == 3)
+    expect(copied.hash == platform.ComputeForOctets(.Sha256, data))
+    expect(CopierVerify(fd, copied.hash, copied.written, idle(), noTick).trouble == copyTrouble.None)
+    closeDescriptor(fd)
+
+    const kept = load(target)
+    expect(kept.Equal(data))
+    const spoiled = CopierBuffer() + 7
+    kept.Set(spoiled, kept.At(spoiled) ^ 64)
+    save(target, kept)
+    const again = openWith(target, 0)
+    expect(CopierVerify(again, copied.hash, copied.written, idle(), noTick).Fault().Matches("Singularity.Apps.DriveWriter.WriteError.MISMATCH"))
+    expect(CopierVerify(again, copied.hash, copied.written + 10, idle(), noTick).Fault().Matches("Singularity.Apps.DriveWriter.WriteError.SHORT_READ"))
+    closeDescriptor(again)
+    discard values.RemoveFile(target)
+}
+
+test "a compressed image is written and read back" {
+    const target = temporaryPath("zst-target.bin")
+    const source = sourceOf(inspected(fixture("payload.img.zst")))
+    const fd = openTarget(target)
+    const copied = CopierWriteStream(source, fd, idle(), noTick)
+    source.Close()
+    expect(copied.written == values.UlongOfI32(payloadSize()))
+    expect(CopierVerify(fd, copied.hash, copied.written, idle(), noTick).trouble == copyTrouble.None)
+    closeDescriptor(fd)
+    discard values.RemoveFile(target)
+}
+
+test "a full target and a stopped copy are told apart" {
+    const full = openWith("/dev/full", 1)
+    if full >= 0 {
+        expect(copyBytes(payload(1000), full, idle(), noTick).Fault().Matches("Singularity.Apps.DriveWriter.WriteError.NO_SPACE"))
+        closeDescriptor(full)
+    }
+    const stopped = idle()
+    stopped.Cancel()
+    const target = temporaryPath("cancel.bin")
+    const fd = openTarget(target)
+    expect(copyBytes(payload(1000), fd, stopped, noTick).Fault().Matches("GLib.IOError.CANCELLED"))
+    closeDescriptor(fd)
+    discard values.RemoveFile(target)
+}
+
+test "the rate gives the time that is left" {
+    const meter = NewRateMeter()
+    expect(meter.Rate() == 0.0)
+    meter.Add(0, 0)
+    meter.Add(1000000, 10000000)
+    const first = meter.Rate() - 10000000.0
+    expect(first < 1.0 && first > -1.0)
+    meter.Add(9000000, 90000000)
+    const second = meter.Rate() - 10000000.0
+    expect(second < 1.0 && second > -1.0)
+    expect(RateMeterSecondsLeft(50, 100, 10.0) == 5)
+    expect(RateMeterSecondsLeft(50, 100, 0.0) == -1)
+    expect(RateMeterSecondsLeft(100, 100, 5.0) == -1)
+    expect(FormatTimeLeft(-1) == "")
+    expect(FormatTimeLeft(30) == "less than a minute left")
+    expect(FormatTimeLeft(61) == "2 minutes left")
+    expect(FormatTimeLeft(3600) == "1 hour left")
+    expect(FormatTimeLeft(3900) == "1 h 5 min left")
+}
+
+fn traits(removable bool, media bool, bus String, optical bool, size u64, hint bool, system bool) DriveTraits {
+    DriveTraits { Removable = removable MediaRemovable = media Bus = strings.Copy(bus) Optical = optical Size = size HintIgnore = hint HoldsSystem = system }
+}
+
+test "only drives that can be erased are offered" {
+    expect(DriveFilterAccept(traits(false, false, "usb", false, 16000000000, false, false)))
+    expect(DriveFilterAccept(traits(false, true, "sdio", false, 32000000000, false, false)))
+    expect(!DriveFilterAccept(traits(false, false, "", false, 512000000000, false, false)))
+    expect(!DriveFilterAccept(traits(true, true, "usb", false, 0, false, false)))
+    expect(!DriveFilterAccept(traits(true, true, "usb", true, 700000000, false, false)))
+    expect(!DriveFilterAccept(traits(true, false, "usb", false, 16000000000, false, true)))
+    expect(DriveFilterIsSystemMount("/") && DriveFilterIsSystemMount("/boot/efi/"))
+    expect(!DriveFilterIsSystemMount("/run/media/me/STICK"))
+}
