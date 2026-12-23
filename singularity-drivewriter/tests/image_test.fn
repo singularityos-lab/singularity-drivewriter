@@ -5,11 +5,10 @@ import sinty.platform
 import sinty.streams
 import sinty.values
 import sit.gio as gio
-import std.env
 import std.text as strings
 import texts
 
-extern c fn testOpen(path *const u8, flags i32, mode u32) i32 as open
+extern c fn testOpen(path *const u8, flags i32, ...) i32 as open
 
 fn payloadSize() i32 { 300000 }
 
@@ -24,7 +23,7 @@ fn payload(count i32) values.Octets {
 }
 
 fn fixture(name String) String {
-    const folder = env.Get("DRIVEWRITER_FIXTURES") else { return "tests/fixtures/" + name }
+    const folder = values.EnvironmentText("DRIVEWRITER_FIXTURES") else { return "tests/fixtures/" + name }
     folder + "/" + name
 }
 

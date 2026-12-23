@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include "decoder-bridge.h"
 
 #include <stdlib.h>
