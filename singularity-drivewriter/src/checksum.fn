@@ -1,0 +1,409 @@
+package main
+
+import sinty.cells
+import sinty.fibers
+import sinty.i18n
+import sinty.numeric
+import sinty.platform
+import sinty.streams
+import sinty.values
+import std.text as strings
+
+struct expectedHashData {
+    kind platform.ChecksumType
+    hex String
+    source String
+}
+
+struct ExpectedHash implements cells.Handle<ExpectedHash> {
+    cell cells.Cell<expectedHashData>
+
+    fn Clone(self) ExpectedHash { ExpectedHash { cell = self.cell.Clone() } }
+
+    fn Same(self, other ExpectedHash) bool { self.cell.Same(other.cell) }
+
+    fn IsNull(self) bool { self.cell.IsNull() }
+
+    fn Id(self) u64 { self.cell.Id() }
+
+    fn Kind(self) platform.ChecksumType { cells.Read(self.cell, fn(data expectedHashData) platform.ChecksumType { data.kind }) }
+
+    fn SetKind(self, value platform.ChecksumType) void { self.cell.Edit(fn(&data expectedHashData) void capture(value) { data.kind = value }) }
+
+    fn Hex(self) String { cells.Read(self.cell, fn(data expectedHashData) String { strings.Copy(data.hex) }) }
+
+    fn SetHex(self, value String) void { self.cell.Edit(fn(&data expectedHashData) void capture(value) { data.hex = strings.Copy(value) }) }
+
+    fn Source(self) String { cells.Read(self.cell, fn(data expectedHashData) String { strings.Copy(data.source) }) }
+
+    fn SetSource(self, value String) void { self.cell.Edit(fn(&data expectedHashData) void capture(value) { data.source = strings.Copy(value) }) }
+
+    fn Algorithm(self) String {
+        return "SHA-512" if self.Kind() == platform.ChecksumType.Sha512 else "SHA-256"
+    }
+
+    fn Matches(self, actual String) bool {
+        return values.Down(actual) == self.Hex()
+    }
+}
+
+fn NoExpectedHash() ExpectedHash { ExpectedHash { cell = cells.NullCell<expectedHashData>() } }
+
+fn expectedHashFields() expectedHashData {
+
+    expectedHashData {
+        kind = platform.ChecksumType.Md5
+        hex = ""
+        source = ""
+    }
+}
+
+fn freshExpectedHash() ExpectedHash {
+
+    ExpectedHash { cell = cells.NewCell(expectedHashFields()) }
+}
+
+fn NewExpectedHash(kind platform.ChecksumType, hex String, source String) ExpectedHash {
+    const made = freshExpectedHash()
+    made.SetKind(kind)
+    made.SetHex(strings.Copy(hex))
+    made.SetSource(strings.Copy(source))
+    made
+}
+
+struct checksumListData {
+    entries cells.Map<String, String>
+    bare Option<String>
+}
+
+struct ChecksumList implements cells.Handle<ChecksumList> {
+    cell cells.Cell<checksumListData>
+
+    fn Clone(self) ChecksumList { ChecksumList { cell = self.cell.Clone() } }
+
+    fn Same(self, other ChecksumList) bool { self.cell.Same(other.cell) }
+
+    fn IsNull(self) bool { self.cell.IsNull() }
+
+    fn Id(self) u64 { self.cell.Id() }
+
+    fn Entries(self) cells.Map<String, String> { cells.Read(self.cell, fn(data checksumListData) cells.Map<String, String> { data.entries.Clone() }) }
+
+    fn SetEntries(self, value cells.Map<String, String>) void { self.cell.Edit(fn(&data checksumListData) void capture(value) { data.entries = value.Clone() }) }
+
+    fn Bare(self) Option<String> { cells.Read(self.cell, fn(data checksumListData) Option<String> { cells.CopyOption(data.bare) }) }
+
+    fn SetBare(self, value Option<String>) void { self.cell.Edit(fn(&data checksumListData) void capture(value) { data.bare = cells.CopyOption(value) }) }
+
+    fn Size(self) i32 {
+        return self.Entries().Size() + (1 if !self.Bare().IsNone() else 0)
+    }
+
+    fn Add(self, hash String, name String) void {
+        const key = ChecksumListBaseName(name)
+        if key == "" return
+        if !self.Entries().Has(key) {
+            self.Entries().Set(strings.Copy(key), strings.Copy(hash))
+        }
+    }
+
+    fn Lookup(self, imageName String) Option<String> {
+        const key = ChecksumListBaseName(imageName)
+        if self.Entries().Has(key) return self.Entries().Get(key)
+        const table = self.Entries()
+        for key2 in table.Keys().Items() {
+            const entry = table.At(key2)
+            if values.Down(key2) == values.Down(key) return .Some(strings.Copy(entry))
+        }
+        if !self.Bare().IsNone() && self.Entries().Size() == 0 return self.Bare()
+        return .None
+    }
+
+    fn ExpectedFor(self, imageName String, source String) Result<ExpectedHash, values.Fault> {
+        const hash = self.Lookup(imageName)
+        if hash.IsNone() {
+            return .Err(values.NewFault("Singularity.Apps.DriveWriter.ChecksumError.NOT_LISTED", i18n.Fill2(tr("%s does not list %s."), source, imageName)))
+        }
+        return .Ok(NewExpectedHash(ChecksumListKindFor(cells.OrEmpty(hash)), cells.OrEmpty(hash), source))
+    }
+}
+
+fn NoChecksumList() ChecksumList { ChecksumList { cell = cells.NullCell<checksumListData>() } }
+
+fn checksumListFields() checksumListData {
+
+    checksumListData {
+        entries = cells.TextTable()
+        bare = .None
+    }
+}
+
+fn freshChecksumList() ChecksumList {
+
+    ChecksumList { cell = cells.NewCell(checksumListFields()) }
+}
+
+fn NewChecksumList() ChecksumList {
+    const made = freshChecksumList()
+    made
+}
+
+fn ChecksumListMaxText() i32 { 4 * 1024 * 1024 }
+
+fn ChecksumListIsHex(text String) bool {
+    if cells.Length(text) != 64 && cells.Length(text) != 128 return false
+    for i in range(0, cells.Length(text), 1) {
+        if !values.IsHexDigit(values.UintOfI8(values.SmallOfU8(cells.ByteAt(text, i)))) return false
+    }
+    return true
+}
+
+fn ChecksumListKindFor(hex String) platform.ChecksumType {
+    return platform.ChecksumType.Sha512 if cells.Length(hex) == 128 else platform.ChecksumType.Sha256
+}
+
+fn ChecksumListCleanHash(text String) Option<String> {
+    var t = cells.Strip(text)
+    const colon = cells.IndexOfChar(t, 58, 0)
+    if colon > 0 {
+        const prefix = values.Replaced(values.Down(cells.Substring(t, 0, colon)), "-", "")
+        if prefix == "sha256" || prefix == "sha512" {
+            t = cells.Strip(cells.Substring(t, colon + 1, -1))
+        }
+    }
+    t = values.Down(t)
+    return .Some(strings.Copy(t)) if ChecksumListIsHex(t) else .None
+}
+
+fn ChecksumListBaseName(path String) String {
+    var p = cells.Strip(path)
+    if strings.StartsWith(p, "./") {
+        p = cells.Substring(p, 2, -1)
+    }
+    const slash = numeric.MaxInt(values.LastIndexOfChar(p, 47, 0), values.LastIndexOfChar(p, 92, 0))
+    return cells.Substring(p, slash + 1, -1) if slash >= 0 else strings.Copy(p)
+}
+
+fn ChecksumListParse(text String) Result<ChecksumList, values.Fault> {
+    if cells.Length(text) > ChecksumListMaxText() {
+        return .Err(values.NewFault("Singularity.Apps.DriveWriter.ChecksumError.INVALID", tr("The checksum file is too large.")))
+    }
+    const list = NewChecksumList()
+    for raw in cells.Split(text, "\n", 0).Items() {
+        const line = cells.Strip(raw)
+        if line == "" || strings.StartsWith(line, "#") continue
+        if strings.StartsWith(line, "SHA256 (") || strings.StartsWith(line, "SHA512 (") {
+            const close = values.LastIndexOf(line, ") = ", 0)
+            if close < 0 continue
+            const name = cells.Substring(line, 8, close - 8)
+            const hash = values.Down(cells.Strip(cells.Substring(line, close + 4, -1)))
+            if ChecksumListIsHex(hash) {
+                list.Add(hash, name)
+            }
+            continue
+        }
+        var space = -1
+        for i in range(0, cells.Length(line), 1) {
+            if cells.ByteAt(line, i) == 32 || cells.ByteAt(line, i) == 9 {
+                space = i
+                break
+            }
+        }
+        if space < 0 {
+            const only = ChecksumListCleanHash(line)
+            if !only.IsNone() && list.Bare().IsNone() {
+                list.SetBare(cells.CopyOption(only))
+            }
+            continue
+        }
+        const hash = values.Down(cells.Substring(line, 0, space))
+        if !ChecksumListIsHex(hash) continue
+        var name = cells.Strip(cells.Substring(line, space, -1))
+        if strings.StartsWith(name, "*") {
+            name = cells.Substring(name, 1, -1)
+        }
+        if name == "" {
+            if list.Bare().IsNone() {
+                list.SetBare(.Some(strings.Copy(hash)))
+            }
+            continue
+        }
+        list.Add(hash, name)
+    }
+    if list.Size() == 0 {
+        return .Err(values.NewFault("Singularity.Apps.DriveWriter.ChecksumError.INVALID", tr("No SHA-256 checksums were found.")))
+    }
+    return .Ok(list)
+}
+
+fn SidecarMaxSize() i64 { i64.From(4 * 1024 * 1024) }
+
+fn SidecarCandidates(imageName String) cells.List<String> {
+    return cells.TextsOf([imageName + ".sha256", imageName + ".sha256sum", imageName + ".sha256.txt", imageName + ".sha512", "SHA256SUMS", "SHA256SUMS.txt", "sha256sums.txt", "sha256sum.txt", "SHA512SUMS", "CHECKSUM"])
+}
+
+fn SidecarLooksLikeList(name String) bool {
+    const n = values.Down(name)
+    return strings.EndsWith(n, "checksum") || strings.EndsWith(n, "checksums") || strings.EndsWith(n, "sha256sums") || strings.EndsWith(n, "sha256sums.txt") || strings.EndsWith(n, ".sha256")
+}
+
+fn SidecarTryFile(file platform.File, imageName String) ExpectedHash {
+    var failure Option<values.Fault> = .None
+    while true {
+        const got = platform.QueryInfo(file, true) else fault {
+            failure = .Some(fault)
+            break
+        }
+        const info = got.Clone()
+        if info.GetFileType() != platform.FileKind.Regular || info.GetSize() > SidecarMaxSize() return NoExpectedHash()
+        var data = values.NoOctets()
+        const got2 = file.LoadContents() else fault {
+            failure = .Some(fault)
+            break
+        }
+        data = got2
+        const text = data.Text()
+        if !values.IsUtf8(text) return NoExpectedHash()
+        const got3 = ChecksumListParse(text) else fault {
+            failure = .Some(fault)
+            break
+        }
+        const list = got3.Clone()
+        const got4 = list.ExpectedFor(imageName, cells.OrEmpty(file.GetBasename())) else fault {
+            failure = .Some(fault)
+            break
+        }
+        return got4.Clone()
+    }
+    match failure {
+        Some(_): { return NoExpectedHash() }
+        None: {}
+    }
+    panic("not reached")
+}
+
+fn SidecarFind(image platform.File) ExpectedHash {
+    const dir = image.GetParent()
+    const name = image.GetBasename()
+    if dir.IsNull() || name.IsNone() return NoExpectedHash()
+    for c in SidecarCandidates(cells.OrEmpty(name)).Items() {
+        const found = SidecarTryFile(dir.GetChild(c), cells.OrEmpty(name))
+        if !found.IsNull() return found.Clone()
+    }
+    var failure Option<values.Fault> = .None
+    while true {
+        const got = platform.EnumerateChildren(dir, true) else fault {
+            failure = .Some(fault)
+            break
+        }
+        const e = got.Clone()
+        var info = platform.NoFileInfo()
+        var seen = 0
+        while true {
+            info = e.NextFile()
+            if !(!info.IsNull() && seen < 2000) break
+            seen += 1
+            const n = info.GetName()
+            if cells.IsText(name, n) || !SidecarLooksLikeList(n) continue
+            const found = SidecarTryFile(dir.GetChild(n), cells.OrEmpty(name))
+            if !found.IsNull() return found.Clone()
+        }
+        break
+    }
+    return NoExpectedHash()
+}
+
+struct hashJobData {
+    meter u64
+    cancellable streams.Cancellable
+    total u64
+}
+
+struct HashJob implements cells.Handle<HashJob> {
+    cell cells.Cell<hashJobData>
+
+    fn Clone(self) HashJob { HashJob { cell = self.cell.Clone() } }
+
+    fn Same(self, other HashJob) bool { self.cell.Same(other.cell) }
+
+    fn IsNull(self) bool { self.cell.IsNull() }
+
+    fn Id(self) u64 { self.cell.Id() }
+
+    fn Cancellable(self) streams.Cancellable { cells.Read(self.cell, fn(data hashJobData) streams.Cancellable { data.cancellable.Clone() }) }
+
+    fn SetCancellable(self, value streams.Cancellable) void { self.cell.Edit(fn(&data hashJobData) void capture(value) { data.cancellable = value.Clone() }) }
+
+    fn Total(self) u64 { cells.Read(self.cell, fn(data hashJobData) u64 { data.total }) }
+
+    fn SetTotal(self, value u64) void { self.cell.Edit(fn(&data hashJobData) void capture(value) { data.total = value }) }
+
+    fn Progress(self) u64 { meterBytes(cells.Read(self.cell, fn(data hashJobData) u64 { data.meter })) }
+
+    /// Hashes a file on a worker. Runs inside a fiber.
+    fn Run(self, file platform.File, kind platform.ChecksumType) Result<String, values.Fault> {
+        const cancel = self.Cancellable()
+        if cancel.IsCancelled() return .Err(copyFailed(.Cancelled, 0).Fault())
+        const info = platform.QueryInfo(file, true) else fault { return .Err(fault) }
+        self.SetTotal(values.UlongOfI64(info.GetSize()))
+        const meter = cells.Read(self.cell, fn(data hashJobData) u64 { data.meter })
+        const path = cells.OrEmpty(file.GetPath())
+        var code i32 = 0
+        const fd = openToRead(path, &code)
+        if fd < 0 return .Err(platform.FaultOfErrno(code, "Error opening file “" + path + "”: "))
+        const source = ImageSource { handle = sourceOpen(fd, 0) gzip = false }
+        const answer = fibers.InWorker<copyAnswer>(fn() copyAnswer capture($cancel, source, kind, meter) {
+            const done = HashJobHashStream(source, kind, cancel, fn(bytes u64) void capture(meter) { setMeter(meter, bytes, bytes) })
+            source.Close()
+            done
+        })
+        if answer.trouble != copyTrouble.None return .Err(answer.Fault())
+        .Ok(strings.Copy(answer.hash))
+    }
+}
+
+fn NoHashJob() HashJob { HashJob { cell = cells.NullCell<hashJobData>() } }
+
+fn hashJobFields() hashJobData {
+
+    hashJobData {
+        meter = newMeter()
+        cancellable = streams.NewCancellable()
+        total = 0
+    }
+}
+
+fn freshHashJob() HashJob {
+
+    HashJob { cell = cells.NewCell(hashJobFields()) }
+}
+
+fn NewHashJob() HashJob {
+    const made = freshHashJob()
+    made
+}
+
+/// Hashes a source to its end; it blocks, so it runs on a worker.
+fn HashJobHashStream(source ImageSource, kind platform.ChecksumType, cancel streams.Cancellable, tick fn(u64) void) copyAnswer {
+    const hash = newHash(kind == platform.ChecksumType.Sha512)
+    const buffer = newBuffer(CopierBuffer())
+    const answer = hashThrough(source, cancel, tick, hash, buffer)
+    freeBuffer(buffer)
+    freeHash(hash)
+    answer
+}
+
+fn hashThrough(source ImageSource, cancel streams.Cancellable, tick fn(u64) void, hash u64, buffer u64) copyAnswer {
+    const size = values.UlongOfI32(CopierBuffer())
+    var count u64 = 0
+    while true {
+        if cancel.IsCancelled() return copyFailed(.Cancelled, 0)
+        const got = source.ReadAll(buffer, size)
+        if got.trouble != copyTrouble.None return got
+        if got.written == 0 break
+        updateHash(hash, buffer, got.written)
+        count = values.AddU64(count, got.written)
+        tick(count)
+    }
+    copyDone(hashText(hash), count)
+}

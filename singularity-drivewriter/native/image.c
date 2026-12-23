@@ -34,6 +34,7 @@ typedef struct {
 
 typedef struct {
     EVP_MD_CTX *context;
+    char text[EVP_MAX_MD_SIZE * 2 + 1];
 } DwHash;
 
 typedef struct {
@@ -189,17 +190,18 @@ void sinty_dw_hash_update (uint64_t handle, uint64_t address, uint64_t size) {
     EVP_DigestUpdate (hash->context, (void *) (uintptr_t) address, size);
 }
 
-void sinty_dw_hash_text (uint64_t handle, char *target) {
+const char *sinty_dw_hash_text (uint64_t handle) {
     static const char digits[] = "0123456789abcdef";
     DwHash *hash = (DwHash *) (uintptr_t) handle;
     unsigned char digest[EVP_MAX_MD_SIZE];
     unsigned int length = 0;
     EVP_DigestFinal_ex (hash->context, digest, &length);
     for (unsigned int i = 0; i < length; i++) {
-        target[i * 2] = digits[digest[i] >> 4];
-        target[i * 2 + 1] = digits[digest[i] & 15];
+        hash->text[i * 2] = digits[digest[i] >> 4];
+        hash->text[i * 2 + 1] = digits[digest[i] & 15];
     }
-    target[length * 2] = '\0';
+    hash->text[length * 2] = '\0';
+    return hash->text;
 }
 
 void sinty_dw_hash_free (uint64_t handle) {
@@ -247,6 +249,22 @@ int32_t sinty_dw_open (const char *path, int32_t *code) {
     int fd = open (path, O_RDONLY | O_CLOEXEC);
     *code = fd < 0 ? errno : 0;
     return fd;
+}
+
+int64_t sinty_dw_zstd_size (int32_t fd) {
+    enum { HEAD_SIZE = 0x8800 };
+    uint8_t *head = malloc (HEAD_SIZE);
+    if (head == NULL) return -1;
+    size_t filled = 0;
+    while (filled < HEAD_SIZE) {
+        ssize_t count = read (fd, head + filled, HEAD_SIZE - filled);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) break;
+        filled += (size_t) count;
+    }
+    int64_t size = dw_zstd_content_size (head, filled);
+    free (head);
+    return size;
 }
 
 void sinty_dw_close (int32_t fd) {

@@ -1,0 +1,321 @@
+package main
+
+import sinty.cells
+import sinty.i18n
+import sinty.platform
+import sinty.streams
+import sinty.values
+import std.text as strings
+
+enum ImageKind {
+    Unknown
+    Raw
+    Iso
+    Disk
+    Xz
+    Gzip
+    Zstd
+    Bzip2
+    Zip
+}
+
+methods ImageKind {
+    fn Value(self) i32 {
+        match self {
+            Unknown: 0
+            Raw: 1
+            Iso: 2
+            Disk: 3
+            Xz: 4
+            Gzip: 5
+            Zstd: 6
+            Bzip2: 7
+            Zip: 8
+        }
+    }
+
+    fn IsCompressed(self) bool {
+        return self.Value() == ImageKind.Xz.Value() || self.Value() == ImageKind.Gzip.Value() || self.Value() == ImageKind.Zstd.Value()
+    }
+
+    fn IsSupported(self) bool {
+        if self == ImageKind.Xz {
+            return decoderAvailable(decodeXz())
+        }
+        if self == ImageKind.Zstd {
+            return decoderAvailable(decodeZstd())
+        }
+        if self == ImageKind.Bzip2 || self == ImageKind.Zip return false
+        return true
+    }
+
+    fn Describe(self) String {
+        match self {
+            Raw: {
+                return tr("Disk image")
+            }
+            Iso: {
+                return tr("ISO image")
+            }
+            Disk: {
+                return tr("Disk image")
+            }
+            Xz: {
+                return tr("Disk image, xz compressed")
+            }
+            Gzip: {
+                return tr("Disk image, gzip compressed")
+            }
+            Zstd: {
+                return tr("Disk image, Zstandard compressed")
+            }
+            Bzip2: {
+                return tr("bzip2 archive")
+            }
+            Zip: {
+                return tr("ZIP archive")
+            }
+            _: {
+                return tr("Unknown file")
+            }
+        }
+    }
+}
+
+/// Returns the value with a number, or the first one.
+fn ImageKindOf(value i32) ImageKind {
+    if value == 1 return ImageKind.Raw
+    if value == 2 return ImageKind.Iso
+    if value == 3 return ImageKind.Disk
+    if value == 4 return ImageKind.Xz
+    if value == 5 return ImageKind.Gzip
+    if value == 6 return ImageKind.Zstd
+    if value == 7 return ImageKind.Bzip2
+    if value == 8 return ImageKind.Zip
+    ImageKind.Unknown
+}
+
+enum Fit {
+    Fits
+    TooLarge
+    Unknown
+}
+
+methods Fit {
+    fn Value(self) i32 {
+        match self {
+            Fits: 0
+            TooLarge: 1
+            Unknown: 2
+        }
+    }
+}
+
+/// Returns the value with a number, or the first one.
+fn FitOf(value i32) Fit {
+    if value == 1 return Fit.TooLarge
+    if value == 2 return Fit.Unknown
+    Fit.Fits
+}
+
+struct imageInfoData {
+    file platform.File
+    name String
+    kind ImageKind
+    fileSize u64
+    imageSize i64
+    problem Option<String>
+}
+
+struct ImageInfo implements cells.Handle<ImageInfo> {
+    cell cells.Cell<imageInfoData>
+
+    fn Clone(self) ImageInfo { ImageInfo { cell = self.cell.Clone() } }
+
+    fn Same(self, other ImageInfo) bool { self.cell.Same(other.cell) }
+
+    fn IsNull(self) bool { self.cell.IsNull() }
+
+    fn Id(self) u64 { self.cell.Id() }
+
+    fn File(self) platform.File { cells.Read(self.cell, fn(data imageInfoData) platform.File { data.file.Clone() }) }
+
+    fn SetFile(self, value platform.File) void { self.cell.Edit(fn(&data imageInfoData) void capture(value) { data.file = value.Clone() }) }
+
+    fn Name(self) String { cells.Read(self.cell, fn(data imageInfoData) String { strings.Copy(data.name) }) }
+
+    fn SetName(self, value String) void { self.cell.Edit(fn(&data imageInfoData) void capture(value) { data.name = strings.Copy(value) }) }
+
+    fn Kind(self) ImageKind { cells.Read(self.cell, fn(data imageInfoData) ImageKind { data.kind }) }
+
+    fn SetKind(self, value ImageKind) void { self.cell.Edit(fn(&data imageInfoData) void capture(value) { data.kind = value }) }
+
+    fn FileSize(self) u64 { cells.Read(self.cell, fn(data imageInfoData) u64 { data.fileSize }) }
+
+    fn SetFileSize(self, value u64) void { self.cell.Edit(fn(&data imageInfoData) void capture(value) { data.fileSize = value }) }
+
+    fn ImageSize(self) i64 { cells.Read(self.cell, fn(data imageInfoData) i64 { data.imageSize }) }
+
+    fn SetImageSize(self, value i64) void { self.cell.Edit(fn(&data imageInfoData) void capture(value) { data.imageSize = value }) }
+
+    fn Problem(self) Option<String> { cells.Read(self.cell, fn(data imageInfoData) Option<String> { cells.CopyOption(data.problem) }) }
+
+    fn SetProblem(self, value Option<String>) void { self.cell.Edit(fn(&data imageInfoData) void capture(value) { data.problem = cells.CopyOption(value) }) }
+
+    fn DisplaySize(self) u64 {
+        return values.UlongOfI64(self.ImageSize()) if self.ImageSize() >= 0 else self.FileSize()
+    }
+
+    fn Fits(self, driveSize u64) Fit {
+        if self.Kind().IsCompressed() return ImageInfoCheckFit(self.ImageSize(), driveSize)
+        return ImageInfoCheckFit(values.LongOfU64(self.FileSize()), driveSize)
+    }
+
+    fn Inspect(self) Result<bool, values.Fault> {
+        const path = self.File().GetPath()
+        if path.IsNone() {
+            return .Err(values.NewFault("GLib.IOError.NOT_SUPPORTED", tr("Only local files can be written")))
+        }
+        const got = platform.QueryInfo(self.File(), true) else fault { return .Err(fault) }
+        const info = got.Clone()
+        if info.GetFileType() == platform.FileKind.Directory {
+            return .Err(values.NewFault("GLib.IOError.IS_DIRECTORY", tr("This is a folder, not an image file")))
+        }
+        self.SetFileSize(values.UlongOfI64(info.GetSize()))
+        const got2 = streams.OpenFile(cells.OrEmpty(self.File().GetPath())) else fault { return .Err(fault) }
+        const stream = got2.Clone()
+        const head = values.NewOctets(ImageInfoHeadSize())
+        var got3 u64 = 0
+        var count i64 = 0
+        const got4 = stream.ReadAll(head, &count, streams.NoCancellable()) else fault { return .Err(fault) }
+        got3 = values.UlongOfI64(count)
+        const got5 = stream.Close(streams.NoCancellable()) else fault { return .Err(fault) }
+        head.Resize(values.IntOfU64(got3))
+        self.SetKind(ImageInfoDetect(head, self.Name()))
+        self.SetImageSize(-1)
+        self.SetProblem(.None)
+        if self.FileSize() == 0 {
+            self.SetProblem(.Some(tr("The file is empty.")))
+            return .Ok(true)
+        }
+        const subject = self.Kind()
+        match subject {
+            Xz: {
+                self.SetImageSize(xzImageSize(cells.OrEmpty(path)))
+            }
+            Zstd: {
+                self.SetImageSize(zstdImageSize(cells.OrEmpty(path)))
+            }
+            Gzip: {
+            }
+            _: {
+                self.SetImageSize(values.LongOfU64(self.FileSize()))
+            }
+        }
+        if self.Kind() == ImageKind.Zip || self.Kind() == ImageKind.Bzip2 {
+            self.SetProblem(.Some(tr("Extract the archive and choose the image inside it.")))
+        } else {
+            if !self.Kind().IsSupported() {
+                self.SetProblem(.Some(tr("Unsupported compression. Decompress the image first.")))
+            }
+        }
+        .Ok(true)
+    }
+}
+
+fn NoImageInfo() ImageInfo { ImageInfo { cell = cells.NullCell<imageInfoData>() } }
+
+fn imageInfoFields() imageInfoData {
+
+    imageInfoData {
+        file = platform.NoFile()
+        name = ""
+        kind = ImageKind.Unknown
+        fileSize = 0
+        imageSize = -1
+        problem = .None
+    }
+}
+
+fn freshImageInfo() ImageInfo {
+
+    ImageInfo { cell = cells.NewCell(imageInfoFields()) }
+}
+
+fn NewImageInfo(file platform.File) ImageInfo {
+    const made = freshImageInfo()
+    made.SetFile(file.Clone())
+    made.SetName(cells.Or(file.GetBasename(), file.GetUri()))
+    made
+}
+
+fn ImageInfoHeadSize() i32 { 0x8800 }
+
+fn ImageInfoDetect(head values.Octets, name String) ImageKind {
+    if ImageInfoStartsWith(head, 0, values.OctetsOfInts([0xFD, 55, 122, 88, 90, 0x00])) return ImageKind.Xz
+    if ImageInfoStartsWith(head, 0, values.OctetsOfInts([0x1F, 0x8B])) return ImageKind.Gzip
+    if ImageInfoStartsWith(head, 0, values.OctetsOfInts([0x28, 0xB5, 0x2F, 0xFD])) return ImageKind.Zstd
+    if ImageInfoStartsWith(head, 0, values.OctetsOfInts([66, 90, 104])) return ImageKind.Bzip2
+    if ImageInfoStartsWith(head, 0, values.OctetsOfInts([80, 75, 0x03, 0x04])) return ImageKind.Zip
+    if ImageInfoStartsWith(head, 0x8001, values.OctetsOfInts([67, 68, 48, 48, 49])) return ImageKind.Iso
+    if ImageInfoStartsWith(head, 512, values.OctetsOfInts([69, 70, 73, 32, 80, 65, 82, 84])) return ImageKind.Disk
+    if ImageInfoStartsWith(head, 510, values.OctetsOfInts([0x55, 0xAA])) return ImageKind.Disk
+    const lower = values.Down(name)
+    for ext in cells.TextsOf([".img", ".raw", ".iso", ".bin", ".dd"]).Items() {
+        if strings.EndsWith(lower, ext) return ImageKind.Raw
+    }
+    return ImageKind.Unknown
+}
+
+fn ImageInfoStartsWith(data values.Octets, offset i32, magic values.Octets) bool {
+    if data.Size() < offset + magic.Size() return false
+    for i in range(0, magic.Size(), 1) {
+        if i32.From(data.At(offset + i)) != i32.From(magic.At(i)) return false
+    }
+    return true
+}
+
+fn ImageInfoCheckFit(imageSize i64, driveSize u64) Fit {
+    if imageSize < 0 return Fit.Unknown
+    return Fit.Fits if values.UlongOfI64(imageSize) <= driveSize else Fit.TooLarge
+}
+
+/// The bytes of an image, decompressed while they are read. It blocks, so it is read on a worker.
+struct ImageSource {
+    handle u64
+    gzip bool
+
+    /// Returns how far the file itself was read.
+    fn Position(self) u64 { sourcePosition(self.handle) }
+
+    /// Reads until the buffer is full or the image ends; written tells how much came.
+    fn ReadAll(self, buffer u64, size u64) copyAnswer {
+        var stage i32 = 0
+        var code i32 = 0
+        const count = sourceRead(self.handle, buffer, size, &stage, &code)
+        if count >= 0 return copyDone("", values.UlongOfI64(count))
+        if stage == stageRead() return copyFailed(.Source, code)
+        if stage == stageIncomplete() && self.gzip return copyFailed(.Incomplete, 0)
+        const reason = if stage == stageIncomplete() { tr("the compressed data ends too early") } else { sourceError(self.handle) }
+        const worded = if self.gzip { reason } else { i18n.Fill1(tr("The image could not be decompressed: %s"), reason) }
+        copyAnswer { hash = "" written = 0 trouble = .Decode code = 0 detail = worded }
+    }
+
+    fn Close(self) void { sourceFree(self.handle) }
+}
+
+/// Opens an image to read what it holds.
+fn NewImageSource(image ImageInfo) Result<ImageSource, values.Fault> {
+    const path = cells.OrEmpty(image.File().GetPath())
+    var code i32 = 0
+    const fd = openToRead(path, &code)
+    if fd < 0 return .Err(platform.FaultOfErrno(code, "Error opening file “" + path + "”: "))
+    const kind = image.Kind()
+    const way = if kind == ImageKind.Xz { decodeXz() } else { if kind == ImageKind.Zstd { decodeZstd() } else { if kind == ImageKind.Gzip { decodeGzip() } else { 0 } } }
+    const handle = sourceOpen(fd, way)
+    if handle == 0 {
+        closeDescriptor(fd)
+        return .Err(values.NewFault("GLib.IOError.NOT_SUPPORTED", tr("This compression is not supported on this computer")))
+    }
+    .Ok(ImageSource { handle = handle gzip = kind == ImageKind.Gzip })
+}

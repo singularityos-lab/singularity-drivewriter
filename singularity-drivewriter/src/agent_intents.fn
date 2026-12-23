@@ -1,0 +1,354 @@
+package main
+
+import sinty
+import sinty.cells
+import sinty.fibers
+import sinty.jsondoc
+import sinty.platform
+import sinty.values
+import std.text as strings
+
+fn intentText(args jsondoc.Object, key String) String {
+    if args.HasMember(key) { cells.Strip(args.GetStringMember(key)) } else { "" }
+}
+
+fn writerOf(app DriveWriterApp) WriterWindow {
+    const active = app.ActiveWriter()
+    if !active.IsNull() return active.Clone()
+    for window in windowsOf(app.Native()).Items() {
+        const found = WriterWindowOf(.Some(window))
+        if !found.IsNull() return found.Clone()
+    }
+    app.ShowWindow()
+    app.ActiveWriter()
+}
+
+fn readyClient(writer WriterWindow) Result<UDisksClient, values.Fault> {
+    var waited = 0
+    while waited < 100 && !writer.AgentReady() {
+        fibers.Sleep(100)
+        waited += 1
+    }
+    const client = writer.AgentClient()
+    if client.IsNull() {
+        return .Err(values.NewFault("GLib.IOError.NOT_CONNECTED", "the disk service of this computer could not be reached: " + writer.AgentClientError()))
+    }
+    .Ok(client.Clone())
+}
+
+fn invalidArgument(message String) values.Fault { values.NewFault("GLib.IOError.INVALID_ARGUMENT", message) }
+
+fn resolveImage(path String) Result<platform.File, values.Fault> {
+    if path == "" return .Err(invalidArgument("give the path of the image file"))
+    if strings.StartsWith(path, "file://") return .Ok(platform.FileForUri(path))
+    if strings.StartsWith(path, "~/") return .Ok(platform.FileForPath(values.JoinPath([values.HomeDirectory(), cells.Substring(path, 2, -1)])))
+    if !strings.StartsWith(path, "/") return .Ok(platform.FileForPath(values.JoinPath([values.HomeDirectory(), path])))
+    .Ok(platform.FileForPath(path))
+}
+
+fn findTarget(client UDisksClient, wanted String) Result<TargetDrive, values.Fault> {
+    if wanted == "" return .Err(invalidArgument("give the drive device or name from drivewriter_drives"))
+    const all = client.Targets()
+    for drive in all.Items() {
+        if drive.Device() == wanted || drive.IdValue() == wanted return .Ok(drive.Clone())
+    }
+    const folded = platform.CaseFold(wanted)
+    var hit = NoTargetDrive()
+    for drive in all.Items() {
+        if !strings.Contains(platform.CaseFold(drive.Title()), folded) continue
+        if !hit.IsNull() return .Err(invalidArgument(wanted + " matches more than one drive; use the device"))
+        hit = drive.Clone()
+    }
+    if !hit.IsNull() return .Ok(hit.Clone())
+    .Err(values.NewFault("GLib.IOError.NOT_FOUND",
+        "no removable drive " + wanted + "; Drive Writer only writes USB drives and memory cards, see drivewriter_drives"))
+}
+
+fn targetsFrom(client UDisksClient, args jsondoc.Object) Result<cells.List<TargetDrive>, values.Fault> {
+    const list = cells.NewList<TargetDrive>(fn(value TargetDrive) TargetDrive { value.Clone() }, fn(left TargetDrive, right TargetDrive) bool { left.Same(right) })
+    const seen = cells.Texts()
+    const wanted = cells.Texts()
+    if args.HasMember("drives") {
+        for entry in args.GetArrayMember("drives").GetElements().Items() { wanted.Add(cells.Strip(entry.GetString())) }
+    }
+    const single = intentText(args, "drive")
+    if single != "" { wanted.Add(single) }
+    for name in wanted.Items() {
+        const drive = findTarget(client, name) else fault { return .Err(fault) }
+        if seen.Contains(drive.IdValue()) continue
+        seen.Add(drive.IdValue())
+        list.Add(drive.Clone())
+    }
+    .Ok(list)
+}
+
+fn driveEntry(b jsondoc.Builder, drive TargetDrive, image ImageInfo) void {
+    b.BeginObject()
+    member(b, "name", drive.Title())
+    member(b, "device", drive.Device())
+    member(b, "size", FormatSize(drive.Size()))
+    if !image.IsNull() && image.Problem().IsNone() {
+        const fit = image.Fits(drive.Size())
+        member(b, "image_fits", if fit == Fit.Fits { "yes" } else { if fit == Fit.TooLarge { "no, too small" } else { "only known while writing" } })
+    }
+    b.EndObject()
+}
+
+fn member(b jsondoc.Builder, name String, value String) void {
+    b.SetMemberName(name)
+    b.AddStringValue(value)
+}
+
+fn placeOf(file platform.File) String {
+    match file.GetPath() {
+        Some($path): path
+        None: file.GetUri()
+    }
+}
+
+fn imageEntry(b jsondoc.Builder, writer WriterWindow) void {
+    const image = writer.AgentImage()
+    b.BeginObject()
+    member(b, "name", image.Name())
+    member(b, "path", placeOf(image.File()))
+    member(b, "kind", image.Kind().Describe())
+    member(b, "file_size", FormatSize(image.FileSize()))
+    if image.Kind().IsCompressed() {
+        member(b, "written_size", if image.ImageSize() >= 0 { FormatSize(u64.From(image.ImageSize())) } else { "known only while writing" })
+    }
+    match image.Problem() {
+        Some(problem): { member(b, "problem", problem) }
+        None: {}
+    }
+    const expected = writer.AgentExpected()
+    if !expected.IsNull() { member(b, "checksum", expected.Algorithm() + " from " + expected.Source()) }
+    member(b, "checksum_state", writer.AgentCheckState())
+    b.EndObject()
+}
+
+fn drivesAnswer(app DriveWriterApp) Result<jsondoc.Node, values.Fault> {
+    const writer = writerOf(app)
+    const client = readyClient(writer) else fault { return .Err(fault) }
+    const b = jsondoc.NewBuilder()
+    b.BeginObject()
+    b.SetMemberName("drives")
+    b.BeginArray()
+    for drive in client.Targets().Items() { driveEntry(b, drive, writer.AgentImage()) }
+    b.EndArray()
+    member(b, "note", "only USB drives and memory cards are listed; the system disk never is")
+    b.EndObject()
+    .Ok(b.GetRoot())
+}
+
+fn imageAnswer(app DriveWriterApp, args jsondoc.Object) Result<jsondoc.Node, values.Fault> {
+    const file = resolveImage(intentText(args, "file")) else fault { return .Err(fault) }
+    if !file.QueryExists() return .Err(values.NewFault("GLib.IOError.NOT_FOUND", placeOf(file) + " does not exist"))
+    const writer = writerOf(app)
+    const client = readyClient(writer) else fault { return .Err(fault) }
+    const before = writer.AgentImage()
+    const opened = writer.AgentSetImage(file) else fault { return .Err(fault) }
+    discard opened
+    const image = writer.AgentImage()
+    if image.IsNull() || !image.File().Equal(file) return .Err(values.NewFault("GLib.IOError.FAILED", "the image was not opened"))
+    const b = jsondoc.NewBuilder()
+    b.BeginObject()
+    b.SetMemberName("image")
+    imageEntry(b, writer)
+    b.SetMemberName("drives")
+    b.BeginArray()
+    for drive in client.Targets().Items() { driveEntry(b, drive, image) }
+    b.EndArray()
+    member(b, "undo", if before.IsNull() { "nothing to undo, no drive was touched" } else { "drivewriter_image with file " + placeOf(before.File()) })
+    b.EndObject()
+    .Ok(b.GetRoot())
+}
+
+fn checkAnswer(app DriveWriterApp, args jsondoc.Object) Result<jsondoc.Node, values.Fault> {
+    const writer = writerOf(app)
+    const client = readyClient(writer) else fault { return .Err(fault) }
+    discard client.Available()
+    const matches = writer.AgentCheck(.Some(intentText(args, "checksum"))) else fault { return .Err(fault) }
+    const b = jsondoc.NewBuilder()
+    b.BeginObject()
+    member(b, "image", writer.AgentImage().Name())
+    b.SetMemberName("matches")
+    b.AddBooleanValue(matches)
+    member(b, "state", writer.AgentCheckState())
+    b.EndObject()
+    .Ok(b.GetRoot())
+}
+
+fn progressNode(writer WriterWindow) jsondoc.Node {
+    const b = jsondoc.NewBuilder()
+    b.BeginObject()
+    if !writer.AgentImage().IsNull() {
+        b.SetMemberName("image")
+        imageEntry(b, writer)
+    }
+    writer.AgentProgress(b)
+    b.EndObject()
+    b.GetRoot()
+}
+
+/// Waits a tenth of a second at a time while the writer works.
+fn waitWhileBusy(writer WriterWindow, turns i32) void {
+    var waited = 0
+    while waited < turns && writer.AgentBusy() {
+        fibers.Sleep(100)
+        waited += 1
+    }
+}
+
+fn writeAnswer(app DriveWriterApp, args jsondoc.Object) Result<jsondoc.Node, values.Fault> {
+    const writer = writerOf(app)
+    const client = readyClient(writer) else fault { return .Err(fault) }
+    const wanted = intentText(args, "file")
+    if wanted != "" {
+        const file = resolveImage(wanted) else fault { return .Err(fault) }
+        const current = writer.AgentImage()
+        if current.IsNull() || !current.File().Equal(file) {
+            const opened = writer.AgentSetImage(file) else fault { return .Err(fault) }
+            discard opened
+        }
+    }
+    const targets = targetsFrom(client, args) else fault { return .Err(fault) }
+    const begun = writer.AgentWrite(targets) else fault { return .Err(fault) }
+    discard begun
+    waitWhileBusy(writer, 20)
+    const root = progressNode(writer)
+    const answer = root.GetObject()
+    answer.SetBooleanMember("checks_after_writing", writer.AgentVerifyAfter())
+    answer.SetStringMember("next", "writing takes minutes; follow it with drivewriter_status")
+    .Ok(root)
+}
+
+fn stopAnswer(app DriveWriterApp) Result<jsondoc.Node, values.Fault> {
+    const writer = writerOf(app)
+    const stopped = writer.AgentStop() else fault { return .Err(fault) }
+    discard stopped
+    waitWhileBusy(writer, 100)
+    .Ok(progressNode(writer))
+}
+
+fn restoreAnswer(app DriveWriterApp, args jsondoc.Object) Result<jsondoc.Node, values.Fault> {
+    const writer = writerOf(app)
+    const client = readyClient(writer) else fault { return .Err(fault) }
+    const target = findTarget(client, intentText(args, "drive")) else fault { return .Err(fault) }
+    const system = values.Down(intentText(args, "filesystem"))
+    if system != "" && system != "fat32" && system != "exfat" return .Err(invalidArgument("filesystem is fat32 or exfat"))
+    const kind = if system == "exfat" { FileSystemKind.Exfat } else { FileSystemKind.Fat32 }
+    const done = writer.AgentRestore(target, kind, intentText(args, "name")) else fault { return .Err(fault) }
+    discard done
+    const root = progressNode(writer)
+    var shown = false
+    for drive in client.Targets().Items() {
+        if drive.IdValue() != target.IdValue() continue
+        for part in client.BlocksOf(drive.Drive()).Items() {
+            if part.Has(IfaceFilesystem()) && part.Str(IfaceBlock(), "IdType") == kind.UdisksType() { shown = true }
+        }
+    }
+    const answer = root.GetObject()
+    answer.SetStringMember("drive", target.Title())
+    answer.SetBooleanMember("restored", shown)
+    if shown return .Ok(root)
+    if answer.HasMember("result") {
+        return .Err(values.NewFault("GLib.IOError.FAILED", answer.GetStringMember("result") + ": " + answer.GetStringMember("message")))
+    }
+    .Err(values.NewFault("GLib.IOError.FAILED", target.Title() + " does not show the new " + kind.Label() + " partition"))
+}
+
+fn ejectAnswer(app DriveWriterApp, args jsondoc.Object) Result<jsondoc.Node, values.Fault> {
+    const writer = writerOf(app)
+    const client = readyClient(writer) else fault { return .Err(fault) }
+    if writer.AgentBusy() return .Err(values.NewFault("GLib.IOError.BUSY", "a drive is being written or restored"))
+    const target = findTarget(client, intentText(args, "drive")) else fault { return .Err(fault) }
+    if !client.Eject(target) {
+        return .Err(values.NewFault("GLib.IOError.FAILED", target.Title() + " could not be ejected; close the files that use it and try again"))
+    }
+    const b = jsondoc.NewBuilder()
+    b.BeginObject()
+    member(b, "ejected", target.Title())
+    b.SetMemberName("still_connected")
+    b.AddBooleanValue(client.Present(target))
+    member(b, "undo", "unplug the drive and plug it in again")
+    b.EndObject()
+    .Ok(b.GetRoot())
+}
+
+/// Offers the intents of Drive Writer to the system agent.
+fn DriveWriterIntentsInstall(host sinty.AppHost, app DriveWriterApp) void {
+    addIntent(host, app, "drivewriter_drives",
+        "The USB drives and memory cards Drive Writer can write, with their size and whether the chosen image fits.",
+        "{\"type\":\"object\",\"properties\":{}}",
+        .Read, fn(owner DriveWriterApp, _args jsondoc.Object) Result<jsondoc.Node, values.Fault> { drivesAnswer(owner) })
+    addIntent(host, app, "drivewriter_image",
+        "Open a disk image (.iso, .img, .raw or xz, gzip, zstd compressed) in Drive Writer. Shows its type, size, any checksum found next to it and which drives it fits. Nothing is written.",
+        "{\"type\":\"object\",\"properties\":{\"file\":{\"type\":\"string\",\"description\":\"path of the image, ~ for the home folder\"}},\"required\":[\"file\"]}",
+        .Undoable, fn(owner DriveWriterApp, args jsondoc.Object) Result<jsondoc.Node, values.Fault> { imageAnswer(owner, args) })
+    addIntent(host, app, "drivewriter_check",
+        "Check the open image against its SHA-256 or SHA-512 checksum. Give the value or the lines of a SHA256SUMS file from the download page, or leave it out to use the checksum found next to the image.",
+        "{\"type\":\"object\",\"properties\":{\"checksum\":{\"type\":\"string\"}}}",
+        .Read, fn(owner DriveWriterApp, args jsondoc.Object) Result<jsondoc.Node, values.Fault> { checkAnswer(owner, args) })
+    addIntent(host, app, "drivewriter_write",
+        "Erase one or more USB drives or memory cards and write the image to them. Everything on those drives is lost. The drive is checked after writing when the setting is on, then ejected.",
+        "{\"type\":\"object\",\"properties\":{\"file\":{\"type\":\"string\",\"description\":\"image to write; the open one when left out\"},\"drive\":{\"type\":\"string\"},\"drives\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}}",
+        .Irreversible, fn(owner DriveWriterApp, args jsondoc.Object) Result<jsondoc.Node, values.Fault> { writeAnswer(owner, args) })
+    addIntent(host, app, "drivewriter_status",
+        "What Drive Writer is doing: the open image, writing or checking progress per drive, and the result.",
+        "{\"type\":\"object\",\"properties\":{}}",
+        .Read, fn(owner DriveWriterApp, _args jsondoc.Object) Result<jsondoc.Node, values.Fault> { .Ok(progressNode(writerOf(owner))) })
+    addIntent(host, app, "drivewriter_stop",
+        "Stop writing. Drives that were being written are left partly written and do not work until they are written again or restored.",
+        "{\"type\":\"object\",\"properties\":{}}",
+        .Irreversible, fn(owner DriveWriterApp, _args jsondoc.Object) Result<jsondoc.Node, values.Fault> { stopAnswer(owner) })
+    addIntent(host, app, "drivewriter_restore",
+        "Erase a USB drive or memory card that holds an image and give it one FAT32 or exFAT partition for files again. Everything on it is lost.",
+        "{\"type\":\"object\",\"properties\":{\"drive\":{\"type\":\"string\"},\"filesystem\":{\"type\":\"string\",\"enum\":[\"fat32\",\"exfat\"]},\"name\":{\"type\":\"string\"}},\"required\":[\"drive\"]}",
+        .Irreversible, fn(owner DriveWriterApp, args jsondoc.Object) Result<jsondoc.Node, values.Fault> { restoreAnswer(owner, args) })
+    addIntent(host, app, "drivewriter_eject",
+        "Safely remove a USB drive or memory card: unmount it and power it off.",
+        "{\"type\":\"object\",\"properties\":{\"drive\":{\"type\":\"string\"}},\"required\":[\"drive\"]}",
+        .Undoable, fn(owner DriveWriterApp, args jsondoc.Object) Result<jsondoc.Node, values.Fault> { ejectAnswer(owner, args) })
+}
+
+/// Offers one intent, answered by a fiber of its own while the application is held.
+fn addIntent(
+    host sinty.AppHost, app DriveWriterApp, name String, description String, schema String, risk sinty.IntentRisk,
+    $answer fn(DriveWriterApp, jsondoc.Object) Result<jsondoc.Node, values.Fault>
+) void {
+    const owner = app.Clone()
+    const answering = sinty.NewCallback<sinty.AgentCall>(fn(call sinty.AgentCall) void capture($owner, $answer) {
+        owner.Hold()
+        const outcome = answer(owner, intentArguments(call))
+        match outcome {
+            Ok(root): { sinty.ReplyIntent(call, jsondoc.ToString(root, false)) }
+            Err(problem): { sinty.FailIntentWithCode(call, faultCode(problem), problem.Message) }
+        }
+        owner.Release()
+    })
+    host.AddIntent(name, description, schema, risk, fn(call sinty.AgentCall) void capture($answering) {
+        const kept = sinty.KeepAgentCall(call)
+        const run = answering.Clone()
+        fibers.Start(fn() void capture($kept, $run) { run.Call(kept) })
+    })
+}
+
+fn intentArguments(call sinty.AgentCall) jsondoc.Object {
+    const root = jsondoc.FromText(call.Arguments) else { return jsondoc.NewObject() }
+    root.GetObject()
+}
+
+/// The number a problem has in GIO.
+fn faultCode(problem values.Fault) i32 {
+    if problem.Matches("GLib.IOError.NOT_FOUND") { return 1 }
+    if problem.Matches("GLib.IOError.EXISTS") { return 2 }
+    if problem.Matches("GLib.IOError.INVALID_ARGUMENT") { return 13 }
+    if problem.Matches("GLib.IOError.PERMISSION_DENIED") { return 14 }
+    if problem.Matches("GLib.IOError.NOT_SUPPORTED") { return 15 }
+    if problem.Matches("GLib.IOError.NOT_MOUNTED") { return 16 }
+    if problem.Matches("GLib.IOError.BUSY") { return 26 }
+    if problem.Matches("GLib.IOError.INVALID_DATA") { return 35 }
+    if problem.Matches("GLib.IOError.NOT_CONNECTED") { return 45 }
+    if problem.Matches("GLib.DBusError") { return 36 }
+    0
+}

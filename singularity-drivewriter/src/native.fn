@@ -1,0 +1,223 @@
+package main
+
+import sinty.values
+import std.bytes
+import std.text as strings
+import texts
+
+extern c fn meterNewNative() u64 as sinty_dw_meter_new
+extern c fn meterReleaseNative(handle u64) void as sinty_dw_meter_release
+extern c fn meterSetNative(handle u64, bytes u64, position u64) void as sinty_dw_meter_set
+extern c fn meterBytesNative(handle u64) u64 as sinty_dw_meter_bytes
+extern c fn meterPositionNative(handle u64) u64 as sinty_dw_meter_position
+extern c fn bufferNative(size u64) u64 as sinty_dw_buffer
+extern c fn bufferFreeNative(address u64) void as sinty_dw_buffer_free
+extern c fn sourceNewNative(descriptor i32, kind i32) u64 as sinty_dw_source_new
+extern c fn sourceFreeNative(handle u64) void as sinty_dw_source_free
+extern c fn sourcePositionNative(handle u64) u64 as sinty_dw_source_position
+extern c fn sourceErrorNative(handle u64) *const u8 as sinty_dw_source_error
+extern c fn sourceReadNative(handle u64, address u64, size u64, stage *i32, code *i32) i64 as sinty_dw_source_read
+extern c fn hashNewNative(wide i32) u64 as sinty_dw_hash_new
+extern c fn hashUpdateNative(handle u64, address u64, size u64) void as sinty_dw_hash_update
+extern c fn hashTextNative(handle u64) *const u8 as sinty_dw_hash_text
+extern c fn hashFreeNative(handle u64) void as sinty_dw_hash_free
+extern c fn writeAllNative(descriptor i32, address u64, size u64, code *i32) i32 as sinty_dw_write_all
+extern c fn syncNative(descriptor i32) i32 as sinty_dw_sync
+extern c fn rewindNative(descriptor i32) i32 as sinty_dw_rewind
+extern c fn readNative(descriptor i32, address u64, size u64, code *i32) i64 as sinty_dw_read
+extern c fn openNative(path *const u8, code *i32) i32 as sinty_dw_open
+extern c fn closeNative(descriptor i32) void as sinty_dw_close
+extern c fn availableNative(kind i32) i32 as dw_decoder_available
+extern c fn xzSizeNative(descriptor i32) i64 as dw_xz_uncompressed_size
+extern c fn textLengthNative(pointer *const u8) u64 as strlen
+extern c fn zstdSizeNative(descriptor i32) i64 as sinty_dw_zstd_size
+
+fn decodeXz() i32 { 1 }
+
+fn decodeZstd() i32 { 2 }
+
+fn decodeGzip() i32 { 3 }
+
+fn stageRead() i32 { 1 }
+
+fn stageFull() i32 { 3 }
+
+fn stageIncomplete() i32 { 5 }
+
+/// Starts two counters that a worker sets and the interface reads.
+fn newMeter() u64 {
+    // SAFETY: the counters are atomic and live until they are released.
+    unsafe { return meterNewNative() }
+}
+
+fn releaseMeter(handle u64) void {
+    // SAFETY: the handle comes from newMeter and is released once.
+    unsafe { meterReleaseNative(handle) }
+}
+
+fn setMeter(handle u64, bytes u64, position u64) void {
+    // SAFETY: the counters are atomic; a missing handle is ignored.
+    unsafe { meterSetNative(handle, bytes, position) }
+}
+
+fn meterBytes(handle u64) u64 {
+    // SAFETY: the counters are atomic; a missing handle gives zero.
+    unsafe { return meterBytesNative(handle) }
+}
+
+fn meterPosition(handle u64) u64 {
+    // SAFETY: the counters are atomic; a missing handle gives zero.
+    unsafe { return meterPositionNative(handle) }
+}
+
+fn newBuffer(size i32) u64 {
+    // SAFETY: the caller frees the memory with freeBuffer.
+    unsafe { return bufferNative(values.UlongOfI32(size)) }
+}
+
+fn freeBuffer(address u64) void {
+    // SAFETY: the address comes from newBuffer and is freed once.
+    unsafe { bufferFreeNative(address) }
+}
+
+/// Reads a descriptor through a decoder, or as it is with kind 0; takes the descriptor unless it gives 0.
+fn sourceOpen(descriptor i32, kind i32) u64 {
+    // SAFETY: the handle owns the descriptor and is freed with sourceFree.
+    unsafe { return sourceNewNative(descriptor, kind) }
+}
+
+fn sourceFree(handle u64) void {
+    // SAFETY: the handle comes from sourceOpen and is freed once.
+    unsafe { sourceFreeNative(handle) }
+}
+
+fn sourcePosition(handle u64) u64 {
+    // SAFETY: the position is atomic.
+    unsafe { return sourcePositionNative(handle) }
+}
+
+fn sourceError(handle u64) String {
+    // SAFETY: the text belongs to the source and is copied here.
+    unsafe { return copyText(sourceErrorNative(handle)) }
+}
+
+fn sourceRead(handle u64, address u64, size u64, &stage i32, &code i32) i64 {
+    var where i32 = 0
+    var errno i32 = 0
+    var count i64 = 0
+    // SAFETY: the buffer at address holds size bytes.
+    unsafe { count = sourceReadNative(handle, address, size, addressOf(where), addressOf(errno)) }
+    stage = where
+    code = errno
+    count
+}
+
+/// Starts a hash: SHA-512 when wide, SHA-256 otherwise.
+fn newHash(wide bool) u64 {
+    const width i32 = if wide { 1 } else { 0 }
+    // SAFETY: the caller frees the hash with freeHash.
+    unsafe { return hashNewNative(width) }
+}
+
+fn updateHash(handle u64, address u64, size u64) void {
+    // SAFETY: the buffer at address holds size bytes.
+    unsafe { hashUpdateNative(handle, address, size) }
+}
+
+/// Ends a hash and returns it in small hexadecimal digits.
+fn hashText(handle u64) String {
+    // SAFETY: the text belongs to the hash and is copied here.
+    unsafe { return copyText(hashTextNative(handle)) }
+}
+
+fn freeHash(handle u64) void {
+    // SAFETY: the handle comes from newHash and is freed once.
+    unsafe { hashFreeNative(handle) }
+}
+
+fn writeAll(descriptor i32, address u64, size u64, &code i32) i32 {
+    var errno i32 = 0
+    var stage i32 = 0
+    // SAFETY: the buffer at address holds size bytes.
+    unsafe { stage = writeAllNative(descriptor, address, size, addressOf(errno)) }
+    code = errno
+    stage
+}
+
+/// Waits until what was written is on the device and gives the errno, or 0.
+fn syncDescriptor(descriptor i32) i32 {
+    // SAFETY: fsync takes any descriptor.
+    unsafe { return syncNative(descriptor) }
+}
+
+/// Goes back to the start and drops the cached pages; gives the errno, or 0.
+fn rewindDescriptor(descriptor i32) i32 {
+    // SAFETY: lseek takes any descriptor.
+    unsafe { return rewindNative(descriptor) }
+}
+
+fn readSome(descriptor i32, address u64, size u64, &code i32) i64 {
+    var errno i32 = 0
+    var count i64 = 0
+    // SAFETY: the buffer at address holds size bytes.
+    unsafe { count = readNative(descriptor, address, size, addressOf(errno)) }
+    code = errno
+    count
+}
+
+fn openToRead(path String, &code i32) i32 {
+    const name = texts.NewCText(path)
+    var errno i32 = 0
+    var descriptor i32 = -1
+    // SAFETY: the path is NUL terminated.
+    unsafe { descriptor = openNative(name.Pointer(), addressOf(errno)) }
+    code = errno
+    descriptor
+}
+
+fn closeDescriptor(descriptor i32) void {
+    // SAFETY: the caller owns the descriptor.
+    unsafe { closeNative(descriptor) }
+}
+
+fn decoderAvailable(kind i32) bool {
+    // SAFETY: the call only looks at its argument.
+    unsafe { return availableNative(kind) != 0 }
+}
+
+/// Returns the size of the image inside an xz file, or -1.
+fn xzImageSize(path String) i64 {
+    var code i32 = 0
+    const descriptor = openToRead(path, &code)
+    if descriptor < 0 return -1
+    var size i64 = -1
+    // SAFETY: the descriptor is open and closed here.
+    unsafe {
+        size = xzSizeNative(descriptor)
+        closeNative(descriptor)
+    }
+    size
+}
+
+/// Returns the size of the image a Zstandard file declares at its start, or -1.
+fn zstdImageSize(path String) i64 {
+    var code i32 = 0
+    const descriptor = openToRead(path, &code)
+    if descriptor < 0 return -1
+    var size i64 = -1
+    // SAFETY: the descriptor is open and closed here.
+    unsafe {
+        size = zstdSizeNative(descriptor)
+        closeNative(descriptor)
+    }
+    size
+}
+
+fn copyText(pointer *const u8) String {
+    // SAFETY: the callers hand over texts that end with a NUL and outlive the call.
+    unsafe {
+        const copied = bytes.CopyFromRaw(pointer, textLengthNative(pointer)) else { return "" }
+        const value = copied.Text() else { return "" }
+        return strings.Copy(value)
+    }
+}

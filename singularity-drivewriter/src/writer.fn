@@ -1,0 +1,390 @@
+package main
+
+import sinty.cells
+import sinty.fibers
+import sinty.i18n
+import sinty.numeric
+import sinty.platform
+import sinty.streams
+import sinty.values
+import sit
+import sit.gio
+import std.text as strings
+
+struct writeJobProgress {
+    phase Phase
+    fraction f64
+    bytes u64
+    rate f64
+    secondsLeft i64
+}
+
+enum Phase {
+    Writing
+    Verifying
+}
+
+methods Phase {
+    fn Value(self) i32 {
+        match self {
+            Writing: 0
+            Verifying: 1
+        }
+    }
+}
+
+/// Returns the value with a number, or the first one.
+fn PhaseOf(value i32) Phase {
+    if value == 1 return Phase.Verifying
+    Phase.Writing
+}
+
+fn CopierBuffer() i32 { 4 * 1024 * 1024 }
+
+enum copyTrouble {
+    None
+    Cancelled
+    Source
+    Decode
+    Incomplete
+    NoSpace
+    WriteFailed
+    ReadFailed
+    ShortRead
+    Mismatch
+}
+
+/// What a copy gave: the hash and the bytes written, or what stopped it.
+struct copyAnswer {
+    hash String
+    written u64
+    trouble copyTrouble
+    code i32
+    detail String
+
+    /// Returns what stopped the copy, worded for people.
+    fn Fault(self) values.Fault {
+        const reason = gio.ErrorStringForErrno(self.code)
+        match self.trouble {
+            None: values.NoFault()
+            Cancelled: values.NewFault("GLib.IOError.CANCELLED", "Operation was cancelled")
+            Source: platform.FaultOfErrno(self.code, "Error reading from file: ")
+            Decode: values.NewFault("GLib.IOError.INVALID_DATA", strings.Copy(self.detail))
+            Incomplete: values.NewFault("GLib.IOError.PARTIAL_INPUT", "Need more input")
+            NoSpace: writeFault("NO_SPACE", tr("The image is larger than the drive."))
+            WriteFailed: writeFault("WRITE_FAILED", i18n.Fill1(tr("Writing failed: %s"), reason))
+            ReadFailed: writeFault("READ_FAILED", i18n.Fill1(tr("Reading the drive failed: %s"), reason))
+            ShortRead: writeFault("SHORT_READ", tr("The drive holds less data than was written to it."))
+            Mismatch: writeFault("MISMATCH", tr("Drive data differs from the image. The drive may be faulty."))
+        }
+    }
+}
+
+fn writeFault(code String, message String) values.Fault { values.NewFault("Singularity.Apps.DriveWriter.WriteError." + code, message) }
+
+fn copyFailed(trouble copyTrouble, code i32) copyAnswer { copyAnswer { hash = "" written = 0 trouble = trouble code = code detail = "" } }
+
+fn copyDone($hash String, written u64) copyAnswer { copyAnswer { hash = hash written = written trouble = .None code = 0 detail = "" } }
+
+/// Copies a source to a descriptor and hashes what it writes; it blocks, so it runs on a worker.
+fn CopierWriteStream(source ImageSource, fd i32, cancel streams.Cancellable, tick fn(u64) void) copyAnswer {
+    const hash = newHash(false)
+    const buffer = newBuffer(CopierBuffer())
+    const answer = writeThrough(source, fd, cancel, tick, hash, buffer)
+    freeBuffer(buffer)
+    freeHash(hash)
+    answer
+}
+
+fn writeThrough(source ImageSource, fd i32, cancel streams.Cancellable, tick fn(u64) void, hash u64, buffer u64) copyAnswer {
+    const size = values.UlongOfI32(CopierBuffer())
+    var written u64 = 0
+    while true {
+        if cancel.IsCancelled() return copyFailed(.Cancelled, 0)
+        const got = source.ReadAll(buffer, size)
+        if got.trouble != copyTrouble.None return got
+        if got.written == 0 break
+        var code i32 = 0
+        const stage = writeAll(fd, buffer, got.written, &code)
+        if stage == stageFull() return copyFailed(.NoSpace, code)
+        if stage != 0 return copyFailed(.WriteFailed, code)
+        updateHash(hash, buffer, got.written)
+        written = values.AddU64(written, got.written)
+        tick(written)
+        if got.written < size break
+    }
+    if cancel.IsCancelled() return copyFailed(.Cancelled, 0)
+    const failure = syncDescriptor(fd)
+    if failure != 0 return copyFailed(.WriteFailed, failure)
+    copyDone(hashText(hash), written)
+}
+
+/// Hashes the first bytes of a descriptor, read past the page cache; it blocks, so it runs on a worker.
+fn CopierReadBack(fd i32, length u64, cancel streams.Cancellable, tick fn(u64) void) copyAnswer {
+    const failure = rewindDescriptor(fd)
+    if failure != 0 return copyFailed(.ReadFailed, failure)
+    const hash = newHash(false)
+    const buffer = newBuffer(CopierBuffer())
+    const answer = readThrough(fd, length, cancel, tick, hash, buffer)
+    freeBuffer(buffer)
+    freeHash(hash)
+    answer
+}
+
+fn readThrough(fd i32, length u64, cancel streams.Cancellable, tick fn(u64) void, hash u64, buffer u64) copyAnswer {
+    const size = values.UlongOfI32(CopierBuffer())
+    var done u64 = 0
+    while done < length {
+        if cancel.IsCancelled() return copyFailed(.Cancelled, 0)
+        const left = values.SubU64(length, done)
+        const want = if left < size { left } else { size }
+        var code i32 = 0
+        const count = readSome(fd, buffer, want, &code)
+        if count < 0 return copyFailed(.ReadFailed, code)
+        if count == 0 return copyFailed(.ShortRead, 0)
+        updateHash(hash, buffer, values.UlongOfI64(count))
+        done = values.AddU64(done, values.UlongOfI64(count))
+        tick(done)
+    }
+    copyDone(hashText(hash), done)
+}
+
+/// Reads a descriptor back and compares its hash; it blocks, so it runs on a worker.
+fn CopierVerify(fd i32, expected String, length u64, cancel streams.Cancellable, tick fn(u64) void) copyAnswer {
+    const answer = CopierReadBack(fd, length, cancel, tick)
+    if answer.trouble == copyTrouble.None && !strings.Equal(answer.hash, expected) return copyFailed(.Mismatch, 0)
+    answer
+}
+
+struct rateMeterData {
+    times cells.List<i64>
+    values cells.List<u64>
+}
+
+struct RateMeter implements cells.Handle<RateMeter> {
+    cell cells.Cell<rateMeterData>
+
+    fn Clone(self) RateMeter { RateMeter { cell = self.cell.Clone() } }
+
+    fn Same(self, other RateMeter) bool { self.cell.Same(other.cell) }
+
+    fn IsNull(self) bool { self.cell.IsNull() }
+
+    fn Id(self) u64 { self.cell.Id() }
+
+    fn Times(self) cells.List<i64> { cells.Read(self.cell, fn(data rateMeterData) cells.List<i64> { data.times.Clone() }) }
+
+    fn SetTimes(self, value cells.List<i64>) void { self.cell.Edit(fn(&data rateMeterData) void capture(value) { data.times = value.Clone() }) }
+
+    fn Values(self) cells.List<u64> { cells.Read(self.cell, fn(data rateMeterData) cells.List<u64> { data.values.Clone() }) }
+
+    fn SetValues(self, value cells.List<u64>) void { self.cell.Edit(fn(&data rateMeterData) void capture(value) { data.values = value.Clone() }) }
+
+    fn Add(self, timeUs i64, valueValue u64) void {
+        self.Times().Add(timeUs)
+        self.Values().Add(valueValue)
+        while self.Times().Size() > 2 && timeUs - self.Times().At(0) > RateMeterWindow() {
+            discard self.Times().RemoveAt(0)
+            discard self.Values().RemoveAt(0)
+        }
+    }
+
+    fn Rate(self) f64 {
+        if self.Times().Size() < 2 return 0.0
+        const span = self.Times().At(self.Times().Size() - 1) - self.Times().At(0)
+        if span <= 0 return 0.0
+        const last = self.Values().At(self.Values().Size() - 1)
+        const first = self.Values().At(0)
+        if last <= first return 0.0
+        return values.RealOfU64(values.SubU64(last, first)) * 1000000.0 / values.RealOfI64(span)
+    }
+}
+
+fn NoRateMeter() RateMeter { RateMeter { cell = cells.NullCell<rateMeterData>() } }
+
+fn rateMeterFields() rateMeterData {
+
+    rateMeterData {
+        times = cells.NewList<i64>(fn(value i64) i64 { value }, fn(left i64, right i64) bool { left == right })
+        values = cells.NewList<u64>(fn(value u64) u64 { value }, fn(left u64, right u64) bool { left == right })
+    }
+}
+
+fn freshRateMeter() RateMeter {
+
+    RateMeter { cell = cells.NewCell(rateMeterFields()) }
+}
+
+fn NewRateMeter() RateMeter {
+    const made = freshRateMeter()
+    made
+}
+
+fn RateMeterWindow() i64 { 5000000 }
+
+fn RateMeterSecondsLeft(done u64, total u64, rate f64) i64 {
+    if rate <= 0.0 || done >= total return -1
+    return values.LongOfF64(numeric.Ceil(values.RealOfU64(values.SubU64(total, done)) / rate))
+}
+
+struct writeJobData {
+    meter u64
+    ticker u32
+    bytesMeter RateMeter
+    positionMeter RateMeter
+    image ImageInfo
+    cancellable streams.Cancellable
+    written u64
+    checksum String
+    progressEvent cells.Signal<writeJobProgress>
+}
+
+struct WriteJob implements cells.Handle<WriteJob> {
+    cell cells.Cell<writeJobData>
+
+    fn Clone(self) WriteJob { WriteJob { cell = self.cell.Clone() } }
+
+    fn Same(self, other WriteJob) bool { self.cell.Same(other.cell) }
+
+    fn IsNull(self) bool { self.cell.IsNull() }
+
+    fn Id(self) u64 { self.cell.Id() }
+
+    fn meter(self) u64 { cells.Read(self.cell, fn(data writeJobData) u64 { data.meter }) }
+
+    fn setMeter(self, value u64) void { self.cell.Edit(fn(&data writeJobData) void capture(value) { data.meter = value }) }
+
+    fn Ticker(self) u32 { cells.Read(self.cell, fn(data writeJobData) u32 { data.ticker }) }
+
+    fn SetTicker(self, value u32) void { self.cell.Edit(fn(&data writeJobData) void capture(value) { data.ticker = value }) }
+
+    fn BytesMeter(self) RateMeter { cells.Read(self.cell, fn(data writeJobData) RateMeter { data.bytesMeter.Clone() }) }
+
+    fn SetBytesMeter(self, value RateMeter) void { self.cell.Edit(fn(&data writeJobData) void capture(value) { data.bytesMeter = value.Clone() }) }
+
+    fn PositionMeter(self) RateMeter { cells.Read(self.cell, fn(data writeJobData) RateMeter { data.positionMeter.Clone() }) }
+
+    fn SetPositionMeter(self, value RateMeter) void { self.cell.Edit(fn(&data writeJobData) void capture(value) { data.positionMeter = value.Clone() }) }
+
+    fn Image(self) ImageInfo { cells.Read(self.cell, fn(data writeJobData) ImageInfo { data.image.Clone() }) }
+
+    fn SetImage(self, value ImageInfo) void { self.cell.Edit(fn(&data writeJobData) void capture(value) { data.image = value.Clone() }) }
+
+    fn Cancellable(self) streams.Cancellable { cells.Read(self.cell, fn(data writeJobData) streams.Cancellable { data.cancellable.Clone() }) }
+
+    fn SetCancellable(self, value streams.Cancellable) void { self.cell.Edit(fn(&data writeJobData) void capture(value) { data.cancellable = value.Clone() }) }
+
+    fn Written(self) u64 { cells.Read(self.cell, fn(data writeJobData) u64 { data.written }) }
+
+    fn SetWritten(self, value u64) void { self.cell.Edit(fn(&data writeJobData) void capture(value) { data.written = value }) }
+
+    fn Checksum(self) String { cells.Read(self.cell, fn(data writeJobData) String { strings.Copy(data.checksum) }) }
+
+    fn SetChecksum(self, value String) void { self.cell.Edit(fn(&data writeJobData) void capture(value) { data.checksum = strings.Copy(value) }) }
+
+    fn OnProgress(self, $handler fn(Phase, f64, u64, f64, i64) void) u64 { cells.Read(self.cell, fn(data writeJobData) cells.Signal<writeJobProgress> { data.progressEvent.Clone() }).Connect(fn(value writeJobProgress) void capture($handler) { handler(value.phase, value.fraction, value.bytes, value.rate, value.secondsLeft) }) }
+
+    fn EmitProgress(self, phase Phase, fraction f64, bytes u64, rate f64, secondsLeft i64) void { cells.Read(self.cell, fn(data writeJobData) cells.Signal<writeJobProgress> { data.progressEvent.Clone() }).Emit(writeJobProgress { phase = phase fraction = fraction bytes = bytes rate = rate secondsLeft = secondsLeft }) }
+
+    fn ForgetProgress(self, id u64) void { cells.Read(self.cell, fn(data writeJobData) cells.Signal<writeJobProgress> { data.progressEvent.Clone() }).Disconnect(id) }
+
+    fn DisconnectHandler(self, id u64) void {
+        cells.Read(self.cell, fn(data writeJobData) cells.Signal<writeJobProgress> { data.progressEvent.Clone() }).Disconnect(id)
+    }
+
+    fn Cancel(self) void {
+        self.Cancellable().Cancel()
+    }
+
+    fn startTicker(self, phase Phase, total u64) void {
+        self.SetBytesMeter(NewRateMeter())
+        self.SetPositionMeter(NewRateMeter())
+        self.setMeter(newMeter())
+        const owner = self.Clone()
+        self.SetTicker(sit.AddTimeout(0, 250, fn() bool capture($owner, phase, total) {
+            owner.reportProgress(phase, total)
+            true
+        }))
+    }
+
+    fn reportProgress(self, phase Phase, total u64) void {
+        const bytes = meterBytes(self.meter())
+        const position = meterPosition(self.meter())
+        const now = values.MonotonicMicros()
+        self.BytesMeter().Add(now, bytes)
+        self.PositionMeter().Add(now, position)
+        const fraction = if total > 0 { values.RealOfU64(position) / values.RealOfU64(total) } else { 0.0 }
+        self.EmitProgress(phase, numeric.Clamp(fraction, 0.0, 1.0), bytes, self.BytesMeter().Rate(), RateMeterSecondsLeft(position, total, self.PositionMeter().Rate()))
+    }
+
+    fn stopTicker(self, phase Phase, total u64) void {
+        if self.Ticker() != 0 { discard sit.RemoveSource(self.Ticker()) }
+        self.SetTicker(0)
+        self.reportProgress(phase, total)
+        releaseMeter(self.meter())
+        self.setMeter(0)
+    }
+
+    /// Copies the image to a descriptor on a worker. Runs inside a fiber.
+    fn Write(self, fd i32) Result<bool, values.Fault> {
+        const source = NewImageSource(self.Image()) else fault { return .Err(fault) }
+        const total = self.Image().FileSize()
+        self.startTicker(Phase.Writing, total)
+        const meter = self.meter()
+        const cancel = self.Cancellable()
+        const answer = fibers.InWorker<copyAnswer>(fn() copyAnswer capture($cancel, source, fd, meter) {
+            const done = CopierWriteStream(source, fd, cancel, fn(bytes u64) void capture(source, meter) { setMeter(meter, bytes, source.Position()) })
+            source.Close()
+            done
+        })
+        self.stopTicker(Phase.Writing, total)
+        if answer.trouble != copyTrouble.None return .Err(answer.Fault())
+        self.SetWritten(answer.written)
+        self.SetChecksum(answer.hash)
+        .Ok(true)
+    }
+
+    /// Reads back what was written on a worker and compares it. Runs inside a fiber.
+    fn Verify(self, fd i32) Result<bool, values.Fault> {
+        const written = self.Written()
+        self.startTicker(Phase.Verifying, written)
+        const meter = self.meter()
+        const cancel = self.Cancellable()
+        const expected = self.Checksum()
+        const answer = fibers.InWorker<copyAnswer>(fn() copyAnswer capture($cancel, $expected, fd, meter, written) {
+            CopierVerify(fd, expected, written, cancel, fn(bytes u64) void capture(meter) { setMeter(meter, bytes, bytes) })
+        })
+        self.stopTicker(Phase.Verifying, written)
+        if answer.trouble != copyTrouble.None return .Err(answer.Fault())
+        .Ok(true)
+    }
+}
+
+fn NoWriteJob() WriteJob { WriteJob { cell = cells.NullCell<writeJobData>() } }
+
+fn writeJobFields() writeJobData {
+
+    writeJobData {
+                    meter = 0
+        ticker = 0
+        bytesMeter = NoRateMeter()
+        positionMeter = NoRateMeter()
+        image = NoImageInfo()
+        cancellable = streams.NoCancellable()
+        written = 0
+        checksum = ""
+        progressEvent = cells.NewSignal<writeJobProgress>()
+    }
+}
+
+fn freshWriteJob() WriteJob {
+
+    WriteJob { cell = cells.NewCell(writeJobFields()) }
+}
+
+fn NewWriteJob(image ImageInfo) WriteJob {
+    const made = freshWriteJob()
+    made.SetImage(image.Clone())
+    made.SetCancellable(streams.NewCancellable())
+    made
+}

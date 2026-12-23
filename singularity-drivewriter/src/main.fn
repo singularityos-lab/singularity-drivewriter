@@ -1,0 +1,18 @@
+package main
+
+import sinty
+import sinty.i18n
+
+fn main(args [String]) i32 {
+    i18n.SetLocale("singularity-drivewriter", i18n.ProgramLocaleDirectory())
+    var options = sinty.NewAppOptions("singularity-drivewriter")
+    options.Add("restore", "", tr("Erase a drive that holds an image"), "")
+    const settled = options.Settle(args)
+    match settled {
+        Some(status): { return status }
+        None: {}
+    }
+    sinty.RunApp<writerState>("dev.sinty.drivewriter", "singularity-drivewriter", tr("Drive Writer"), true, args, fn(host sinty.AppHost) writerState {
+        writerState { app = DriveWriterApp { host = .Some(host) } }
+    })
+}

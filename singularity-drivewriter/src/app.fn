@@ -1,0 +1,310 @@
+package main
+
+import sinty
+import sinty.appcore
+import sinty.cells
+import sinty.collections as col
+import sinty.platform
+import sinty.values
+import sit
+import std.format
+import std.text as strings
+import texts
+
+/// The Drive Writer application, shared by its windows.
+struct DriveWriterApp implements cells.Handle<DriveWriterApp> {
+    host Option<sinty.AppHost>
+
+    fn Clone(self) DriveWriterApp { DriveWriterApp { host = self.host } }
+
+    fn Same(self, other DriveWriterApp) bool { self.host.IsSome() == other.host.IsSome() }
+
+    fn IsNull(self) bool { self.host.IsNone() }
+
+    fn Id(self) u64 { 0 }
+
+    fn Host(self) sinty.AppHost { values.Must(self.host) }
+
+    fn Native(self) sit.Application { self.Host().Application.Native }
+
+    fn Hold(self) void { self.Host().Hold() }
+
+    fn Release(self) void { self.Host().Release() }
+
+    /// Creates a window of the application.
+    fn Window(self, title String, width i32, height i32) sinty.AppWindow { self.Host().NewWindow(title, width, height) }
+
+    fn ActiveWriter(self) WriterWindow { WriterWindowOf(self.Native().GetActiveWindow()) }
+
+    fn ShowWindow(self) void {
+        const shown = match self.Native().GetActiveWindow() {
+            Some(active): active
+            None: NewWriterWindow(self).base().Window
+        }
+        shown.Present()
+        if !restorePending() return
+        setRestorePending(false)
+        const writer = WriterWindowOf(.Some(shown))
+        if !writer.IsNull() { writer.ShowRestore() }
+    }
+
+    fn OpenFiles(self, uris texts.List) void {
+        const writer = self.ActiveWriter()
+        if writer.IsNull() || uris.Len() == 0 return
+        writer.OpenImage(platform.FileForUri(uris.At(0)))
+    }
+
+    fn RestoreDrive(self) void {
+        self.ShowWindow()
+        const writer = self.ActiveWriter()
+        if !writer.IsNull() { writer.ShowRestore() }
+    }
+}
+
+fn NoDriveWriterApp() DriveWriterApp { DriveWriterApp { host = .None } }
+
+@threadlocal
+var restoreWanted bool = false
+
+fn restorePending() bool { restoreWanted.With(fn(wanted bool) bool { wanted }) }
+
+fn setRestorePending(value bool) void { restoreWanted.Edit(fn(&wanted bool) void capture(value) { wanted = value }) }
+
+@threadlocal
+var writerWindows col.Map<WriterWindow> = col.NewMap<WriterWindow>()
+
+fn windowKey(window sit.Window) String {
+    const id = window.Id()
+    format.U64(u64.From(id.Slot)) + ":" + format.U64(u64.From(id.Generation))
+}
+
+/// Remembers which writer a window shows, until it goes away.
+fn registerWriterWindow(shown WriterWindow) void {
+    const window = shown.base().Window
+    const key = windowKey(window)
+    const kept = shown.Clone()
+    writerWindows.Edit(fn(&windows col.Map<WriterWindow>) void capture(key, kept) { windows.Set(key, kept.Clone()) })
+    discard window.OnDestroy(fn() void capture($key) {
+        writerWindows.Edit(fn(&windows col.Map<WriterWindow>) void capture(key) { discard windows.Remove(key) })
+    })
+}
+
+fn WriterWindowOf(window Option<sit.Window>) WriterWindow {
+    const shown = match window {
+        Some(found): windowKey(found)
+        None: ""
+    }
+    var result = NoWriterWindow()
+    writerWindows.With(fn(windows col.Map<WriterWindow>) void capture(shown, &result) {
+        discard windows.Visit(shown, fn(found WriterWindow) void capture(&result) { result = found.Clone() })
+    })
+    result
+}
+
+struct writerState implements sinty.AppState<writerState> {
+    app DriveWriterApp
+
+    fn Startup(&self, host sinty.AppHost) void {
+        const provider = sit.NewCssProvider()
+        provider.LoadFromString(DriveWriterCss())
+        match sit.DisplayGetDefault() {
+            Some(display): sit.StyleContextAddProviderForDisplay(display, provider, sit.StyleProviderPriorityUser() + 1)
+            None: {}
+        }
+        const application = host.Application
+        application.SetMenubar(writerMenu())
+        DriveWriterIntentsInstall(host, self.app)
+        const quitting = self.app.Clone()
+        discard host.AddCommand("quit", fn() void capture($quitting) { closeWindows(quitting.Native()) })
+        discard host.AddCommand("settings", fn() void { discard sinty.OpenAppSettings("dev.sinty.drivewriter") })
+        const writing = self.app.Clone()
+        discard host.AddValueCommand("write-image", "as", fn(value sinty.Variant) void capture($writing) {
+            const uris = value.Strings()
+            if uris.Len() == 0 return
+            writing.ShowWindow()
+            writing.OpenFiles(uris)
+        })
+        const restoring = self.app.Clone()
+        discard host.AddCommand("restore-drive", fn() void capture($restoring) { restoring.RestoreDrive() })
+        application.SetAccels("app.quit", ["<Control>q"])
+        application.SetAccels("app.settings", ["<Control>comma"])
+        application.SetAccels("win.close", ["<Control>w"])
+        application.SetAccels("win.open", ["<Control>o"])
+        application.SetAccels("win.write", ["<Control>Return"])
+        application.SetAccels("win.cancel", ["<Control>period"])
+        application.SetAccels("win.refresh", ["<Control>r", "F5"])
+        application.SetAccels("win.open-checksum", ["<Control><Shift>o"])
+        application.SetAccels("win.check-image", ["<Control>k"])
+        application.SetAccels("win.select-all", ["<Control><Shift>a"])
+        application.SetAccels("win.restore", ["<Control><Shift>r"])
+    }
+
+    fn CommandLine(&self, arguments texts.List, directory String) Option<sinty.StartupRequest> {
+        if arguments.Contains("--restore") {
+            if self.app.Native().GetActiveWindow().IsSome() {
+                self.app.RestoreDrive()
+                return .None
+            }
+            setRestorePending(true)
+        }
+        sinty.CommandLineRequest(arguments, directory)
+    }
+
+    fn BuildPlan(&self, $request sinty.StartupRequest) sinty.StartupPlan<writerState> {
+        discard self.app
+        var plan = sinty.NewStartupPlan<writerState>(.Structured)
+        plan.Version = "drivewriter-1"
+        const kind = request.Kind
+        if kind == sinty.StartupRequestKind.Service {
+            var ready = sinty.MainTask<writerState>("ready", .Prepare,
+                fn(&state writerState, context sinty.StartupContext) Result<void, sinty.StartupError> {
+                    discard state.app
+                    discard context.Cancelled()
+                    .Ok
+                })
+            ready.Reaches(.ShellReady)
+            ready.Reaches(.ContentReady)
+            ready.Reaches(.Interactive)
+            plan.Add($ready)
+            return plan
+        }
+        var window = sinty.MainTask<writerState>("window", .Shell,
+            fn(&state writerState, context sinty.StartupContext) Result<void, sinty.StartupError> {
+                state.app.ShowWindow()
+                context.SetWindow(state.app.Native().GetActiveWindow())
+                .Ok
+            })
+        window.Reaches(.ShellReady)
+        if kind != sinty.StartupRequestKind.Open {
+            window.Reaches(.ContentReady)
+            window.Reaches(.Interactive)
+            plan.Add($window)
+            return plan
+        }
+        plan.Add($window)
+        const files = request.Files()
+        var open = sinty.MainTask<writerState>("open-file", .Content,
+            fn(&state writerState, context sinty.StartupContext) Result<void, sinty.StartupError> capture($files) {
+                discard context.Cancelled()
+                state.app.OpenFiles(files)
+                .Ok
+            })
+        open.DependsOn("window")
+        open.Reaches(.ContentReady)
+        open.Reaches(.Interactive)
+        plan.Add($open)
+        plan
+    }
+
+    fn HandleRequest(&self, $request sinty.StartupRequest) void {
+        self.app.ShowWindow()
+        if request.Kind == sinty.StartupRequestKind.Open { self.app.OpenFiles(request.Files()) }
+    }
+
+    fn PrepareMove(&self) Result<void, sinty.MigrationError> {
+        for window in windowsOf(self.app.Native()).Items() {
+            const writer = WriterWindowOf(.Some(window))
+            if writer.IsNull() continue
+            const ready = writer.PrepareMove() else fault {
+                return .Err(sinty.MigrationError { Failure = .Unsupported Message = strings.Copy(fault.Message) })
+            }
+            discard ready
+        }
+        .Ok
+    }
+
+    fn SaveModel(&self) sinty.Variant {
+        discard self.app
+        var model = sinty.NewVariantBuilder("a{sv}")
+        model.End()
+    }
+
+    fn RestoreModel(&self, model sinty.Variant) Result<void, sinty.MigrationError> {
+        discard self.app
+        discard model.Len()
+        .Ok
+    }
+
+    fn WindowKind(&self, window sit.Window) String {
+        discard self.app
+        if WriterWindowOf(.Some(window)).IsNull() { "" } else { "writer" }
+    }
+
+    fn SaveWindow(&self, window sit.Window) sinty.Variant {
+        const writer = WriterWindowOf(.Some(window))
+        if writer.IsNull() return self.SaveModel()
+        appcore.SintyVariant(writer.SaveMigration())
+    }
+
+    fn MigrationFiles(&self) texts.List {
+        var all = texts.NewList()
+        for window in windowsOf(self.app.Native()).Items() {
+            const writer = WriterWindowOf(.Some(window))
+            if writer.IsNull() continue
+            for file in writer.MigrationFiles().Items() { all.Append(strings.Copy(file)) }
+        }
+        all
+    }
+
+    fn RebuildWindow(&self, kind String, data sinty.Variant) Option<sit.Window> {
+        if kind != "writer" return .None
+        var writer = NoWriterWindow()
+        for window in windowsOf(self.app.Native()).Items() {
+            const found = WriterWindowOf(.Some(window))
+            if !found.IsNull() && found.IsUnused() { writer = found.Clone() }
+        }
+        if writer.IsNull() { writer = NewWriterWindow(self.app) }
+        writer.RestoreMigration(appcore.VariantFromSinty(data))
+        .Some(writer.base().Window)
+    }
+}
+
+/// The windows of an application, copied so they can close while they are walked.
+fn windowsOf(application sit.Application) cells.List<sit.Window> {
+    const found = application.GetWindows()
+    const each = cells.NewList<sit.Window>(fn(value sit.Window) sit.Window { value }, fn(left sit.Window, right sit.Window) bool { left.Same(right) })
+    for at in range(0, found.Len()) {
+        const taken = found.At(at, fn(value sit.Window) sit.Window { value }) else { break }
+        each.Add(taken)
+    }
+    each
+}
+
+fn closeWindows(application sit.Application) void {
+    for window in windowsOf(application).Items() { window.Close() }
+}
+
+fn writerMenu() sit.Menu {
+    const menu = sit.NewMenu()
+    const file = sit.NewMenu()
+    const f1 = sit.NewMenu()
+    f1.Append(.Some(tr("Choose Image…")), .Some("win.open"))
+    f1.Append(.Some(tr("Choose Checksum File…")), .Some("win.open-checksum"))
+    f1.Append(.Some(tr("Write to Drive…")), .Some("win.write"))
+    f1.Append(.Some(tr("Stop Writing")), .Some("win.cancel"))
+    file.AppendSection(.None, f1)
+    const f3 = sit.NewMenu()
+    f3.Append(.Some(tr("Restore a Drive…")), .Some("win.restore"))
+    file.AppendSection(.None, f3)
+    const f2 = sit.NewMenu()
+    f2.Append(.Some(tr("Close Window")), .Some("win.close"))
+    f2.Append(.Some(tr("Quit")), .Some("app.quit"))
+    file.AppendSection(.None, f2)
+    menu.AppendSubmenu(.Some(tr("File")), file)
+    const editing = sit.NewMenu()
+    const e1 = sit.NewMenu()
+    e1.Append(.Some(tr("Check the Image Now")), .Some("win.check-image"))
+    e1.Append(.Some(tr("Select All Drives")), .Some("win.select-all"))
+    e1.Append(.Some(tr("Check the Drive After Writing")), .Some("win.verify"))
+    editing.AppendSection(.None, e1)
+    const e2 = sit.NewMenu()
+    e2.Append(.Some(tr("Settings")), .Some("app.settings"))
+    editing.AppendSection(.None, e2)
+    menu.AppendSubmenu(.Some(tr("Edit")), editing)
+    const viewing = sit.NewMenu()
+    viewing.Append(.Some(tr("Refresh Drives")), .Some("win.refresh"))
+    menu.AppendSubmenu(.Some(tr("View")), viewing)
+    menu
+}
+
+fn DriveWriterCss() String { "\n.drivewriter-ring {\n    color: @accent_bg_color;\n    font-size: 22px;\n    font-weight: 700;\n}\n\n.drivewriter-task-ring {\n    color: @accent_bg_color;\n}\n\n.drivewriter-numbers {\n    font-feature-settings: \"tnum\";\n}\n" }

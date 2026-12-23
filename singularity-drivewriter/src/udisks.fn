@@ -1,0 +1,426 @@
+package main
+
+import sinty.appcore
+import sinty.cells
+import sinty.disks
+import sinty.fibers
+import sinty.i18n
+import sinty.values
+import std.format
+import std.text as strings
+
+enum FileSystemKind {
+    Fat32
+    Exfat
+}
+
+methods FileSystemKind {
+    fn Value(self) i32 {
+        match self {
+            Fat32: 0
+            Exfat: 1
+        }
+    }
+
+    fn UdisksType(self) String {
+        return "exfat" if self.Value() == FileSystemKind.Exfat.Value() else "vfat"
+    }
+
+    fn MbrType(self) String {
+        return "0x07" if self.Value() == FileSystemKind.Exfat.Value() else "0x0c"
+    }
+
+    fn LabelLimit(self) i32 {
+        return 15 if self.Value() == FileSystemKind.Exfat.Value() else 11
+    }
+
+    fn Label(self) String {
+        return "exFAT" if self.Value() == FileSystemKind.Exfat.Value() else "FAT32"
+    }
+
+    fn CheckLabel(self, text String) Option<String> {
+        if cells.CharCount(text) > self.LabelLimit() return .Some(i18n.Fill1(i18n.TrNIn("singularity-drivewriter", "Use at most %d character.", "Use at most %d characters.", self.LabelLimit()), format.I32(self.LabelLimit())))
+        var c u32 = 0
+        var i = 0
+        while cells.NextChar(text, &i, &c) {
+            if c < 0x20 || c == 0x7f return .Some(tr("The name has characters that are not allowed."))
+            if self.Value() == FileSystemKind.Fat32.Value() && (c > 0x7e || cells.IndexOfChar("\"*+,./:;<=>?[\\]|", c, 0) >= 0) return .Some(tr("FAT32 names can use only letters A to Z, digits, spaces and a few symbols."))
+            if self.Value() == FileSystemKind.Exfat.Value() && cells.IndexOfChar("\"*/:<>?\\|", c, 0) >= 0 return .Some(tr("The name has characters that are not allowed."))
+        }
+        return .None
+    }
+
+    fn NormalizeLabel(self, text String) String {
+        const t = cells.Strip(text)
+        return values.Up(t) if self.Value() == FileSystemKind.Fat32.Value() else strings.Copy(t)
+    }
+}
+
+/// Returns the value with a number, or the first one.
+fn FileSystemKindOf(value i32) FileSystemKind {
+    if value == 1 return FileSystemKind.Exfat
+    FileSystemKind.Fat32
+}
+
+struct DriveTraits {
+    Removable bool
+    MediaRemovable bool
+    Bus String
+    Optical bool
+    Size u64
+    HintIgnore bool
+    HoldsSystem bool
+
+    fn Clone(self) DriveTraits {
+        DriveTraits {
+            Removable = self.Removable
+            MediaRemovable = self.MediaRemovable
+            Bus = strings.Copy(self.Bus)
+            Optical = self.Optical
+            Size = self.Size
+            HintIgnore = self.HintIgnore
+            HoldsSystem = self.HoldsSystem
+        }
+    }
+}
+
+fn ZeroDriveTraits() DriveTraits {
+    DriveTraits { Removable = false MediaRemovable = false Bus = "" Optical = false Size = 0 HintIgnore = false HoldsSystem = false }
+}
+
+fn valueDriveTraits(from Option<DriveTraits>) DriveTraits {
+    match from {
+        Some(held): held.Clone()
+        None: panic("no value")
+    }
+}
+
+fn DriveFilterSystemMounts() cells.List<String> {
+    cells.TextsOf(["/", "/boot", "/boot/efi", "/efi", "/usr", "/var", "/home", "/sysroot", "/run/rootfsbase"])
+}
+
+fn DriveFilterAccept(t DriveTraits) bool {
+    if t.Size == 0 || t.Optical || t.HintIgnore || t.HoldsSystem return false
+    return t.Removable || t.MediaRemovable || t.Bus == "usb" || t.Bus == "sdio" || t.Bus == "ieee1394"
+}
+
+fn DriveFilterIsSystemMount(mountPoint String) bool {
+    const m = cells.Substring(mountPoint, 0, cells.Length(mountPoint) - 1) if strings.EndsWith(mountPoint, "/") && cells.Length(mountPoint) > 1 else strings.Copy(mountPoint)
+    for s in DriveFilterSystemMounts().Items() {
+        if m == s return true
+    }
+    return false
+}
+
+struct targetDriveData {
+    drive disks.UObject
+    block disks.UObject
+    title String
+    device String
+    size u64
+}
+
+struct TargetDrive implements cells.Handle<TargetDrive> {
+    cell cells.Cell<targetDriveData>
+
+    fn Clone(self) TargetDrive { TargetDrive { cell = self.cell.Clone() } }
+
+    fn Same(self, other TargetDrive) bool { self.cell.Same(other.cell) }
+
+    fn IsNull(self) bool { self.cell.IsNull() }
+
+    fn Id(self) u64 { self.cell.Id() }
+
+    fn Drive(self) disks.UObject { cells.Read(self.cell, fn(data targetDriveData) disks.UObject { data.drive.Clone() }) }
+
+    fn SetDrive(self, value disks.UObject) void { self.cell.Edit(fn(&data targetDriveData) void capture(value) { data.drive = value.Clone() }) }
+
+    fn Block(self) disks.UObject { cells.Read(self.cell, fn(data targetDriveData) disks.UObject { data.block.Clone() }) }
+
+    fn SetBlock(self, value disks.UObject) void { self.cell.Edit(fn(&data targetDriveData) void capture(value) { data.block = value.Clone() }) }
+
+    fn Title(self) String { cells.Read(self.cell, fn(data targetDriveData) String { strings.Copy(data.title) }) }
+
+    fn SetTitle(self, value String) void { self.cell.Edit(fn(&data targetDriveData) void capture(value) { data.title = strings.Copy(value) }) }
+
+    fn Device(self) String { cells.Read(self.cell, fn(data targetDriveData) String { strings.Copy(data.device) }) }
+
+    fn SetDevice(self, value String) void { self.cell.Edit(fn(&data targetDriveData) void capture(value) { data.device = strings.Copy(value) }) }
+
+    fn Size(self) u64 { cells.Read(self.cell, fn(data targetDriveData) u64 { data.size }) }
+
+    fn SetSize(self, value u64) void { self.cell.Edit(fn(&data targetDriveData) void capture(value) { data.size = value }) }
+
+    fn IdValue(self) String {
+        return self.Drive().Path()
+    }
+}
+
+fn NoTargetDrive() TargetDrive { TargetDrive { cell = cells.NullCell<targetDriveData>() } }
+
+fn targetDriveFields() targetDriveData {
+
+    targetDriveData {
+        drive = disks.NoUObject()
+        block = disks.NoUObject()
+        title = ""
+        device = ""
+        size = 0
+    }
+}
+
+fn freshTargetDrive() TargetDrive {
+
+    TargetDrive { cell = cells.NewCell(targetDriveFields()) }
+}
+
+fn NewTargetDrive() TargetDrive {
+    const made = freshTargetDrive()
+    made
+}
+
+/// The drives UDisks2 knows, and what this application does with them.
+struct UDisksClient implements cells.Handle<UDisksClient> {
+    base disks.UDisksClient
+
+    fn Clone(self) UDisksClient { UDisksClient { base = self.base.Clone() } }
+
+    fn Same(self, other UDisksClient) bool { self.base.Same(other.base) }
+
+    fn IsNull(self) bool { self.base.IsNull() }
+
+    fn Id(self) u64 { self.base.Id() }
+
+    fn OnChanged(self, $handler fn() void) u64 { self.base.OnChanged($handler) }
+
+    fn Available(self) bool { self.base.Available() }
+
+    fn Lookup(self, path Option<String>) disks.UObject {
+        if path.IsNone() || cells.IsText(path, "") || cells.IsText(path, "/") return disks.NoUObject()
+        self.base.Lookup(path)
+    }
+
+    fn All(self) cells.List<disks.UObject> { self.base.All() }
+
+    fn BlocksOf(self, drive disks.UObject) cells.List<disks.UObject> {
+        const direct = cells.Handles<disks.UObject>()
+        const everything = self.All()
+        for o in everything.Items() {
+            if o.Has(IfaceBlock()) && o.Str(IfaceBlock(), "Drive") == drive.Path() {
+                direct.Add(o.Clone())
+            }
+        }
+        const result = cells.Handles<disks.UObject>()
+        result.AddAll(direct)
+        for o2 in everything.Items() {
+            if !o2.Has(IfaceBlock()) continue
+            const backing = o2.Str(IfaceBlock(), "CryptoBackingDevice")
+            for d in direct.Items() {
+                if backing == d.Path() {
+                    result.Add(o2.Clone())
+                    break
+                }
+            }
+        }
+        return result
+    }
+
+    fn WholeBlock(self, drive disks.UObject) disks.UObject {
+        for o in self.BlocksOf(drive).Items() {
+            if o.Has(IfacePartition()) continue
+            if o.Str(IfaceBlock(), "Drive") != drive.Path() continue
+            return o.Clone()
+        }
+        return disks.NoUObject()
+    }
+
+    fn Traits(self, drive disks.UObject) DriveTraits {
+        var t = ZeroDriveTraits()
+        t.Removable = drive.Flag(IfaceDrive(), "Removable")
+        t.MediaRemovable = drive.Flag(IfaceDrive(), "MediaRemovable")
+        t.Bus = drive.Str(IfaceDrive(), "ConnectionBus")
+        t.Optical = drive.Flag(IfaceDrive(), "Optical")
+        t.Size = drive.U64(IfaceDrive(), "Size")
+        t.HintIgnore = false
+        t.HoldsSystem = false
+        for b in self.BlocksOf(drive).Items() {
+            if b.Flag(IfaceBlock(), "HintIgnore") && !b.Has(IfacePartition()) {
+                t.HintIgnore = true
+            }
+            if b.Has(IfaceSwap()) && b.Flag(IfaceSwap(), "Active") {
+                t.HoldsSystem = true
+            }
+            if !b.Has(IfaceFilesystem()) continue
+            for m in b.MountPoints().Items() {
+                if DriveFilterIsSystemMount(m) {
+                    t.HoldsSystem = true
+                }
+            }
+        }
+        return t
+    }
+
+    fn Targets(self) cells.List<TargetDrive> {
+        const list = cells.Handles<TargetDrive>()
+        for o in self.All().Items() {
+            if !o.Has(IfaceDrive()) continue
+            if !DriveFilterAccept(self.Traits(o)) continue
+            const block = self.WholeBlock(o)
+            if block.IsNull() continue
+            const t = NewTargetDrive()
+            t.SetDrive(o.Clone())
+            t.SetBlock(block.Clone())
+            t.SetSize(block.U64(IfaceBlock(), "Size"))
+            if t.Size() == 0 {
+                t.SetSize(o.U64(IfaceDrive(), "Size"))
+            }
+            t.SetDevice(block.Device())
+            const vendor = cells.Strip(o.Str(IfaceDrive(), "Vendor"))
+            const model = cells.Strip(o.Str(IfaceDrive(), "Model"))
+            if model == "" {
+                t.SetTitle(strings.Copy(vendor))
+            } else {
+                if vendor == "" || strings.StartsWith(model, vendor) {
+                    t.SetTitle(strings.Copy(model))
+                } else {
+                    t.SetTitle(vendor + " " + model)
+                }
+            }
+            if t.Title() == "" {
+                t.SetTitle(tr("Removable Drive"))
+            }
+            list.Add(t.Clone())
+        }
+        list.Sort(fn(a TargetDrive, b TargetDrive) i32 {
+            strings.Compare(a.Device(), b.Device())
+        })
+        return list
+    }
+
+    fn Release(self, target TargetDrive) Result<bool, values.Fault> {
+        const blocks = self.BlocksOf(target.Drive())
+        for b in blocks.Items() {
+            if b.Str(IfaceBlock(), "CryptoBackingDevice") == "/" || b.Str(IfaceBlock(), "CryptoBackingDevice") == "" continue
+            const done = self.Unmount(b) else fault { return .Err(fault) }
+            discard done
+        }
+        for b2 in blocks.Items() {
+            const done = self.Unmount(b2) else fault { return .Err(fault) }
+            discard done
+        }
+        for b3 in blocks.Items() {
+            if b3.Has(IfaceSwap()) && b3.Flag(IfaceSwap(), "Active") {
+                const got = b3.Call(IfaceSwap(), "Stop", optionsOnly(), -1) else fault { return .Err(fault) }
+                discard got
+            }
+            if !b3.Has(IfaceEncrypted()) continue
+            for o in self.All().Items() {
+                if o.Has(IfaceBlock()) && o.Str(IfaceBlock(), "CryptoBackingDevice") == b3.Path() {
+                    const got = b3.Call(IfaceEncrypted(), "Lock", optionsOnly(), -1) else fault { return .Err(fault) }
+                    discard got
+                    break
+                }
+            }
+        }
+        .Ok(true)
+    }
+
+    fn Unmount(self, b disks.UObject) Result<bool, values.Fault> {
+        if !b.Has(IfaceFilesystem()) || b.MountPoints().Size() == 0 return .Ok(true)
+        const got = b.Call(IfaceFilesystem(), "Unmount", optionsOnly(), -1) else fault { return .Err(fault) }
+        discard got
+        .Ok(true)
+    }
+
+    /// Opens the whole drive with a method of its block and returns the descriptor.
+    fn OpenFor(self, target TargetDrive, method String) Result<i32, values.Fault> {
+        if !target.Block().Has(IfaceBlock()) {
+            return .Err(values.NewFault("GLib.IOError.NOT_FOUND", tr("The drive is no longer connected.")))
+        }
+        target.Block().CallWithFd(method, optionsOnly())
+    }
+
+    fn Eject(self, target TargetDrive) bool {
+        const released = self.Release(target) else { return false }
+        discard released
+        var done = false
+        if target.Drive().Flag(IfaceDrive(), "Ejectable") && answered(target.Drive(), "Eject") { done = true }
+        if target.Drive().Flag(IfaceDrive(), "CanPowerOff") && !self.Lookup(.Some(target.Drive().Path())).IsNull() && answered(target.Drive(), "PowerOff") {
+            done = true
+        }
+        done
+    }
+
+    fn CanFormat(self, kind FileSystemKind) bool {
+        var missing = ""
+        const available = self.base.CanFormat(kind.UdisksType(), &missing) else { return false }
+        available
+    }
+
+    fn WaitFor(self, path String, ifaceName String) Result<disks.UObject, values.Fault> {
+        for _i in range(0, 100, 1) {
+            const found = self.Lookup(.Some(strings.Copy(path)))
+            if !found.IsNull() && found.Has(ifaceName) return .Ok(found)
+            fibers.Sleep(100)
+        }
+        .Err(values.NewFault("GLib.IOError.TIMED_OUT", tr("The drive timed out.")))
+    }
+
+    fn Restore(self, target TargetDrive, kind FileSystemKind, label String) Result<bool, values.Fault> {
+        const done = self.Release(target) else fault { return .Err(fault) }
+        discard done
+        const got = target.Block().Call(IfaceBlock(), "Format", appcore.VariantTuple(appcore.VariantsOf([appcore.VariantString("dos"), disks.EmptyOptions()])), 600000) else fault { return .Err(fault) }
+        discard got
+        const got2 = self.WaitFor(target.Block().Path(), IfacePartitionTable()) else fault { return .Err(fault) }
+        const block = got2.Clone()
+        const formatOptions = appcore.NewVariantBuilder("a{sv}")
+        const name = kind.NormalizeLabel(label)
+        if name != "" {
+            formatOptions.AddEntry(appcore.VariantString("label"), appcore.VariantVariant(appcore.VariantString(name)))
+        }
+        formatOptions.AddEntry(appcore.VariantString("update-partition-type"), appcore.VariantVariant(appcore.VariantBoolean(true)))
+        const got3 = block.Call(IfacePartitionTable(), "CreatePartitionAndFormat", appcore.VariantTuple(appcore.VariantsOf([appcore.VariantUint64(1048576), appcore.VariantUint64(0), appcore.VariantString(kind.MbrType()), appcore.VariantString(""), disks.EmptyOptions(), appcore.VariantString(kind.UdisksType()), formatOptions.End()])), 600000) else fault { return .Err(fault) }
+        discard got3
+        .Ok(true)
+    }
+
+    fn Present(self, target TargetDrive) bool {
+        return !self.Lookup(.Some(target.Drive().Path())).IsNull() && !self.Lookup(.Some(target.Block().Path())).IsNull()
+    }
+}
+
+fn NoUDisksClient() UDisksClient { UDisksClient { base = disks.NoUDisksClient() } }
+
+fn UDisksClientCreate() Result<UDisksClient, values.Fault> {
+    const base = disks.CreateUDisksClient() else fault { return .Err(fault) }
+    .Ok(UDisksClient { base = base })
+}
+
+/// Calls a method that takes only options and tells whether it worked.
+fn answered(target disks.UObject, method String) bool {
+    const reply = target.Call(IfaceDrive(), method, optionsOnly(), -1) else { return false }
+    discard reply
+    true
+}
+
+fn optionsOnly() appcore.Variant { appcore.VariantTuple(appcore.VariantsOf([disks.EmptyOptions()])) }
+
+fn Udisks() String { "org.freedesktop.UDisks2" }
+
+fn IfaceDrive() String { "org.freedesktop.UDisks2.Drive" }
+
+fn IfaceBlock() String { "org.freedesktop.UDisks2.Block" }
+
+fn IfacePartition() String { "org.freedesktop.UDisks2.Partition" }
+
+fn IfaceFilesystem() String { "org.freedesktop.UDisks2.Filesystem" }
+
+fn IfaceEncrypted() String { "org.freedesktop.UDisks2.Encrypted" }
+
+fn IfaceSwap() String { "org.freedesktop.UDisks2.Swapspace" }
+
+fn IfacePartitionTable() String { "org.freedesktop.UDisks2.PartitionTable" }
+
+fn IfaceManager() String { "org.freedesktop.UDisks2.Manager" }
+
+fn ManagerPath() String { "/org/freedesktop/UDisks2/Manager" }

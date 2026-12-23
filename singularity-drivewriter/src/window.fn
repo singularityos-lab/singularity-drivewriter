@@ -1,0 +1,2760 @@
+package main
+
+import gvariant
+import sinty
+import sinty.appcore
+import sinty.cells
+import sinty.fibers
+import sinty.i18n
+import sinty.jsondoc
+import sinty.numeric
+import sinty.platform
+import sinty.values
+import sit
+import sit.gio
+import std.format
+import std.text as strings
+
+enum CheckState {
+    None
+    Ready
+    Checking
+    Match
+    Mismatch
+    Failed
+}
+
+methods CheckState {
+    fn Value(self) i32 {
+        match self {
+            None: 0
+            Ready: 1
+            Checking: 2
+            Match: 3
+            Mismatch: 4
+            Failed: 5
+        }
+    }
+}
+
+/// Returns the value with a number, or the first one.
+fn CheckStateOf(value i32) CheckState {
+    if value == 1 return CheckState.Ready
+    if value == 2 return CheckState.Checking
+    if value == 3 return CheckState.Match
+    if value == 4 return CheckState.Mismatch
+    if value == 5 return CheckState.Failed
+    CheckState.None
+}
+
+struct writerSettingsData {
+    gsettings appcore.Settings
+    verify bool
+    parallelValue bool
+    noticeEvent cells.Signal<String>
+}
+
+struct WriterSettings implements cells.Handle<WriterSettings> {
+    cell cells.Cell<writerSettingsData>
+
+    fn Clone(self) WriterSettings { WriterSettings { cell = self.cell.Clone() } }
+
+    fn Same(self, other WriterSettings) bool { self.cell.Same(other.cell) }
+
+    fn IsNull(self) bool { self.cell.IsNull() }
+
+    fn Id(self) u64 { self.cell.Id() }
+
+    fn Gsettings(self) appcore.Settings { cells.Read(self.cell, fn(data writerSettingsData) appcore.Settings { data.gsettings.Clone() }) }
+
+    fn SetGsettings(self, value appcore.Settings) void { self.cell.Edit(fn(&data writerSettingsData) void capture(value) { data.gsettings = value.Clone() }) }
+
+    fn Verify(self) bool { cells.Read(self.cell, fn(data writerSettingsData) bool { data.verify }) }
+
+    fn SetVerify(self, value bool) void {
+        if self.Verify() == value return
+        self.cell.Edit(fn(&data writerSettingsData) void capture(value) { data.verify = value })
+        self.EmitNotice("verify")
+    }
+
+    fn Parallel(self) bool { cells.Read(self.cell, fn(data writerSettingsData) bool { data.parallelValue }) }
+
+    fn SetParallel(self, value bool) void {
+        if self.Parallel() == value return
+        self.cell.Edit(fn(&data writerSettingsData) void capture(value) { data.parallelValue = value })
+        self.EmitNotice("parallel")
+    }
+
+    fn OnNotice(self, $handler fn(String) void) u64 { cells.Read(self.cell, fn(data writerSettingsData) cells.Signal<String> { data.noticeEvent.Clone() }).Connect($handler) }
+
+    fn EmitNotice(self, property String) void { cells.Read(self.cell, fn(data writerSettingsData) cells.Signal<String> { data.noticeEvent.Clone() }).Emit(property) }
+
+    fn ForgetNotice(self, id u64) void { cells.Read(self.cell, fn(data writerSettingsData) cells.Signal<String> { data.noticeEvent.Clone() }).Disconnect(id) }
+
+    /// Calls the handler each time this property is set.
+    fn OnNotify(self, name String, $handler fn() void) u64 {
+        const wanted = strings.Copy(name)
+        self.OnNotice(fn(property String) void capture($handler, $wanted) { if property == wanted { handler() } })
+    }
+
+    fn DisconnectHandler(self, id u64) void {
+        cells.Read(self.cell, fn(data writerSettingsData) cells.Signal<String> { data.noticeEvent.Clone() }).Disconnect(id)
+    }
+
+    fn Load(self) void {
+        self.SetGsettings(appcore.NewSettings("dev.sinty.drivewriter"))
+        self.Migrate()
+        self.bind("verify-after-write")
+        self.bind("write-at-once")
+    }
+
+    /// Keeps a property and its key alike, as g_settings_bind does.
+    fn bind(self, key String) void {
+        const owner = self.Clone()
+        owner.take(key)
+        discard self.Gsettings().OnChanged(key, fn(changed String) void capture($owner) { owner.take(changed) })
+        const writer = self.Clone()
+        const kept = strings.Copy(key)
+        discard self.OnNotify(if key == "write-at-once" { "parallel" } else { "verify" }, fn() void capture($writer, $kept) {
+            const value = if kept == "write-at-once" { writer.Parallel() } else { writer.Verify() }
+            if writer.Gsettings().GetBoolean(kept) != value { discard writer.Gsettings().SetBoolean(kept, value) }
+        })
+    }
+
+    fn take(self, key String) void {
+        const value = self.Gsettings().GetBoolean(key)
+        if key == "write-at-once" { self.SetParallel(value) } else { self.SetVerify(value) }
+    }
+
+    fn Migrate(self) void {
+        const kf = platform.NewKeyFile()
+        var failure Option<values.Fault> = .None
+        while true {
+            const got = kf.LoadFromFile(WriterSettingsLegacyPath(), 0) else fault {
+                failure = .Some(fault)
+                break
+            }
+            break
+        }
+        match failure {
+            Some(e): {
+                return
+            }
+            None: {}
+        }
+        var failure2 Option<values.Fault> = .None
+        while true {
+            const got = kf.GetBoolean("writer", "verify") else fault {
+                failure2 = .Some(fault)
+                break
+            }
+            discard self.Gsettings().SetBoolean("verify-after-write", got)
+            break
+        }
+        var failure3 Option<values.Fault> = .None
+        while true {
+            const got = kf.GetBoolean("writer", "parallel") else fault {
+                failure3 = .Some(fault)
+                break
+            }
+            discard self.Gsettings().SetBoolean("write-at-once", got)
+            break
+        }
+        gio.SettingsSync()
+        discard values.RemoveFile(WriterSettingsLegacyPath())
+    }
+}
+
+fn NoWriterSettings() WriterSettings { WriterSettings { cell = cells.NullCell<writerSettingsData>() } }
+
+fn writerSettingsFields() writerSettingsData {
+
+    writerSettingsData {
+        gsettings = appcore.NoSettings()
+        verify = true
+        parallelValue = true
+        noticeEvent = cells.NewSignal<String>()
+    }
+}
+
+fn freshWriterSettings() WriterSettings {
+
+    WriterSettings { cell = cells.NewCell(writerSettingsFields()) }
+}
+
+fn NewWriterSettings() WriterSettings {
+    const made = freshWriterSettings()
+    made
+}
+
+fn WriterSettingsLegacyPath() String {
+    return values.JoinPath([values.UserConfigDirectory(), "singularity", "drivewriter.ini"])
+}
+
+struct driveTaskData {
+    target TargetDrive
+    job WriteJob
+    finished bool
+    ok bool
+    removed bool
+    verified bool
+    ejected bool
+    phase Phase
+    fraction f64
+    failureTitle String
+    failure String
+    row Option<sinty.ActionRow>
+    ring Option<sinty.CircularProgress>
+}
+
+struct DriveTask implements cells.Handle<DriveTask> {
+    cell cells.Cell<driveTaskData>
+
+    fn Clone(self) DriveTask { DriveTask { cell = self.cell.Clone() } }
+
+    fn Same(self, other DriveTask) bool { self.cell.Same(other.cell) }
+
+    fn IsNull(self) bool { self.cell.IsNull() }
+
+    fn Id(self) u64 { self.cell.Id() }
+
+    fn Target(self) TargetDrive { cells.Read(self.cell, fn(data driveTaskData) TargetDrive { data.target.Clone() }) }
+
+    fn SetTarget(self, value TargetDrive) void { self.cell.Edit(fn(&data driveTaskData) void capture(value) { data.target = value.Clone() }) }
+
+    fn Job(self) WriteJob { cells.Read(self.cell, fn(data driveTaskData) WriteJob { data.job.Clone() }) }
+
+    fn SetJob(self, value WriteJob) void { self.cell.Edit(fn(&data driveTaskData) void capture(value) { data.job = value.Clone() }) }
+
+    fn Finished(self) bool { cells.Read(self.cell, fn(data driveTaskData) bool { data.finished }) }
+
+    fn SetFinished(self, value bool) void { self.cell.Edit(fn(&data driveTaskData) void capture(value) { data.finished = value }) }
+
+    fn Ok(self) bool { cells.Read(self.cell, fn(data driveTaskData) bool { data.ok }) }
+
+    fn SetOk(self, value bool) void { self.cell.Edit(fn(&data driveTaskData) void capture(value) { data.ok = value }) }
+
+    fn Removed(self) bool { cells.Read(self.cell, fn(data driveTaskData) bool { data.removed }) }
+
+    fn SetRemoved(self, value bool) void { self.cell.Edit(fn(&data driveTaskData) void capture(value) { data.removed = value }) }
+
+    fn Verified(self) bool { cells.Read(self.cell, fn(data driveTaskData) bool { data.verified }) }
+
+    fn SetVerified(self, value bool) void { self.cell.Edit(fn(&data driveTaskData) void capture(value) { data.verified = value }) }
+
+    fn Ejected(self) bool { cells.Read(self.cell, fn(data driveTaskData) bool { data.ejected }) }
+
+    fn SetEjected(self, value bool) void { self.cell.Edit(fn(&data driveTaskData) void capture(value) { data.ejected = value }) }
+
+    fn Phase(self) Phase { cells.Read(self.cell, fn(data driveTaskData) Phase { data.phase }) }
+
+    fn SetPhase(self, value Phase) void { self.cell.Edit(fn(&data driveTaskData) void capture(value) { data.phase = value }) }
+
+    fn Fraction(self) f64 { cells.Read(self.cell, fn(data driveTaskData) f64 { data.fraction }) }
+
+    fn SetFraction(self, value f64) void { self.cell.Edit(fn(&data driveTaskData) void capture(value) { data.fraction = value }) }
+
+    fn FailureTitle(self) String { cells.Read(self.cell, fn(data driveTaskData) String { strings.Copy(data.failureTitle) }) }
+
+    fn SetFailureTitle(self, value String) void { self.cell.Edit(fn(&data driveTaskData) void capture(value) { data.failureTitle = strings.Copy(value) }) }
+
+    fn Failure(self) String { cells.Read(self.cell, fn(data driveTaskData) String { strings.Copy(data.failure) }) }
+
+    fn SetFailure(self, value String) void { self.cell.Edit(fn(&data driveTaskData) void capture(value) { data.failure = strings.Copy(value) }) }
+
+    fn Row(self) Option<sinty.ActionRow> { cells.Read(self.cell, fn(data driveTaskData) Option<sinty.ActionRow> { data.row }) }
+
+    fn SetRow(self, value Option<sinty.ActionRow>) void { self.cell.Edit(fn(&data driveTaskData) void capture(value) { data.row = value }) }
+
+    fn Ring(self) Option<sinty.CircularProgress> { cells.Read(self.cell, fn(data driveTaskData) Option<sinty.CircularProgress> { data.ring }) }
+
+    fn SetRing(self, value Option<sinty.CircularProgress>) void { self.cell.Edit(fn(&data driveTaskData) void capture(value) { data.ring = value }) }
+
+    fn Overall(self, withVerify bool) f64 {
+        if self.Finished() return 1.0
+        if !withVerify {
+            return self.Fraction() if self.Phase() == Phase.Writing else 1.0
+        }
+        return self.Fraction() / 2.0 if self.Phase() == Phase.Writing else 0.5 + self.Fraction() / 2.0
+    }
+}
+
+fn NoDriveTask() DriveTask { DriveTask { cell = cells.NullCell<driveTaskData>() } }
+
+fn driveTaskFields() driveTaskData {
+
+    driveTaskData {
+        target = NoTargetDrive()
+        job = NoWriteJob()
+        finished = false
+        ok = false
+        removed = false
+        verified = false
+        ejected = false
+        phase = Phase.Writing
+        fraction = 0.0
+        failureTitle = ""
+        failure = ""
+        row = .None
+        ring = .None
+    }
+}
+
+fn freshDriveTask() DriveTask {
+
+    DriveTask { cell = cells.NewCell(driveTaskFields()) }
+}
+
+fn NewDriveTask(target TargetDrive) DriveTask {
+    const made = freshDriveTask()
+    made.SetTarget(target.Clone())
+    made
+}
+
+struct writerWindowData {
+    app DriveWriterApp
+    settings WriterSettings
+    client UDisksClient
+    clientError String
+    clientLoading bool
+    image ImageInfo
+    chosen cells.Set<String>
+    drives cells.List<TargetDrive>
+    tasks cells.List<DriveTask>
+    hashJob HashJob
+    busy bool
+    restoring bool
+    closeAfter bool
+    inhibitCookie u32
+    returnPage String
+    expected ExpectedHash
+    checkState CheckState
+    checkError String
+    expectedFromPaste bool
+    stack Option<sit.Stack>
+    imageIcon Option<sit.Image>
+    imageName Option<sit.Label>
+    imageDetail Option<sit.Label>
+    imageProblem Option<sit.Label>
+    driveStack Option<sit.Stack>
+    driveGroup Option<sinty.PreferencesGroup>
+    noDrives Option<sinty.StatusPage>
+    driveRows cells.List<sit.WidgetRef>
+    checks cells.Map<String, sit.CheckButton>
+    fitLabel Option<sit.Label>
+    checkRow Option<sinty.ActionRow>
+    checkRing sinty.CircularProgress
+    checkButton Option<sit.Button>
+    checkClear Option<sit.Button>
+    checkStop Option<sit.Button>
+    pasteRow Option<sinty.EntryRow>
+    modeRow Option<sinty.SelectionRow>
+    ring sinty.CircularProgress
+    phaseLabel Option<sit.Label>
+    targetLabel Option<sit.Label>
+    detailLabel Option<sit.Label>
+    taskGroup Option<sinty.PreferencesGroup>
+    taskRows cells.List<sit.WidgetRef>
+    resultPage Option<sinty.StatusPage>
+    resultGroup Option<sinty.PreferencesGroup>
+    resultRows cells.List<sit.WidgetRef>
+    againButton Option<sit.Button>
+    retryButton Option<sit.Button>
+    writeBubble Option<sit.Button>
+    openBubble Option<sit.Button>
+    cancelBubble Option<sit.Button>
+    backBubble Option<sit.Button>
+    restoreBubble Option<sit.Button>
+    restoreStack Option<sit.Stack>
+    restoreGroup Option<sinty.PreferencesGroup>
+    restoreNone Option<sinty.StatusPage>
+    restoreRows cells.List<sit.WidgetRef>
+    restoreId Option<String>
+    fsRow Option<sinty.SelectionRow>
+    labelRow Option<sinty.EntryRow>
+    exfatAvailable bool
+    stopped bool
+    launcherFraction f64
+}
+
+struct WriterWindow implements cells.Handle<WriterWindow> {
+    native Option<sinty.AppWindow>
+    cell cells.Cell<writerWindowData>
+
+    fn Clone(self) WriterWindow { WriterWindow { native = self.native cell = self.cell.Clone() } }
+
+    fn Same(self, other WriterWindow) bool { self.cell.Same(other.cell) }
+
+    fn IsNull(self) bool { self.cell.IsNull() }
+
+    fn Id(self) u64 { self.cell.Id() }
+
+    fn base(self) sinty.AppWindow { values.Must(self.native) }
+
+    fn App(self) DriveWriterApp { cells.Read(self.cell, fn(data writerWindowData) DriveWriterApp { data.app.Clone() }) }
+
+    fn SetApp(self, value DriveWriterApp) void { self.cell.Edit(fn(&data writerWindowData) void capture(value) { data.app = value.Clone() }) }
+
+    fn Settings(self) WriterSettings { cells.Read(self.cell, fn(data writerWindowData) WriterSettings { data.settings.Clone() }) }
+
+    fn SetSettings(self, value WriterSettings) void { self.cell.Edit(fn(&data writerWindowData) void capture(value) { data.settings = value.Clone() }) }
+
+    fn Client(self) UDisksClient { cells.Read(self.cell, fn(data writerWindowData) UDisksClient { data.client.Clone() }) }
+
+    fn SetClient(self, value UDisksClient) void { self.cell.Edit(fn(&data writerWindowData) void capture(value) { data.client = value.Clone() }) }
+
+    fn ClientError(self) String { cells.Read(self.cell, fn(data writerWindowData) String { strings.Copy(data.clientError) }) }
+
+    fn SetClientError(self, value String) void { self.cell.Edit(fn(&data writerWindowData) void capture(value) { data.clientError = strings.Copy(value) }) }
+
+    fn ClientLoading(self) bool { cells.Read(self.cell, fn(data writerWindowData) bool { data.clientLoading }) }
+
+    fn SetClientLoading(self, value bool) void { self.cell.Edit(fn(&data writerWindowData) void capture(value) { data.clientLoading = value }) }
+
+    fn Image(self) ImageInfo { cells.Read(self.cell, fn(data writerWindowData) ImageInfo { data.image.Clone() }) }
+
+    fn SetImage(self, value ImageInfo) void { self.cell.Edit(fn(&data writerWindowData) void capture(value) { data.image = value.Clone() }) }
+
+    fn Chosen(self) cells.Set<String> { cells.Read(self.cell, fn(data writerWindowData) cells.Set<String> { data.chosen.Clone() }) }
+
+    fn SetChosen(self, value cells.Set<String>) void { self.cell.Edit(fn(&data writerWindowData) void capture(value) { data.chosen = value.Clone() }) }
+
+    fn Drives(self) cells.List<TargetDrive> { cells.Read(self.cell, fn(data writerWindowData) cells.List<TargetDrive> { data.drives.Clone() }) }
+
+    fn SetDrives(self, value cells.List<TargetDrive>) void { self.cell.Edit(fn(&data writerWindowData) void capture(value) { data.drives = value.Clone() }) }
+
+    fn Tasks(self) cells.List<DriveTask> { cells.Read(self.cell, fn(data writerWindowData) cells.List<DriveTask> { data.tasks.Clone() }) }
+
+    fn SetTasks(self, value cells.List<DriveTask>) void { self.cell.Edit(fn(&data writerWindowData) void capture(value) { data.tasks = value.Clone() }) }
+
+    fn HashJob(self) HashJob { cells.Read(self.cell, fn(data writerWindowData) HashJob { data.hashJob.Clone() }) }
+
+    fn SetHashJob(self, value HashJob) void { self.cell.Edit(fn(&data writerWindowData) void capture(value) { data.hashJob = value.Clone() }) }
+
+    fn Busy(self) bool { cells.Read(self.cell, fn(data writerWindowData) bool { data.busy }) }
+
+    fn SetBusy(self, value bool) void { self.cell.Edit(fn(&data writerWindowData) void capture(value) { data.busy = value }) }
+
+    fn Restoring(self) bool { cells.Read(self.cell, fn(data writerWindowData) bool { data.restoring }) }
+
+    fn SetRestoring(self, value bool) void { self.cell.Edit(fn(&data writerWindowData) void capture(value) { data.restoring = value }) }
+
+    fn CloseAfter(self) bool { cells.Read(self.cell, fn(data writerWindowData) bool { data.closeAfter }) }
+
+    fn SetCloseAfter(self, value bool) void { self.cell.Edit(fn(&data writerWindowData) void capture(value) { data.closeAfter = value }) }
+
+    fn InhibitCookie(self) u32 { cells.Read(self.cell, fn(data writerWindowData) u32 { data.inhibitCookie }) }
+
+    fn SetInhibitCookie(self, value u32) void { self.cell.Edit(fn(&data writerWindowData) void capture(value) { data.inhibitCookie = value }) }
+
+    fn ReturnPage(self) String { cells.Read(self.cell, fn(data writerWindowData) String { strings.Copy(data.returnPage) }) }
+
+    fn SetReturnPage(self, value String) void { self.cell.Edit(fn(&data writerWindowData) void capture(value) { data.returnPage = strings.Copy(value) }) }
+
+    fn Expected(self) ExpectedHash { cells.Read(self.cell, fn(data writerWindowData) ExpectedHash { data.expected.Clone() }) }
+
+    fn SetExpected(self, value ExpectedHash) void { self.cell.Edit(fn(&data writerWindowData) void capture(value) { data.expected = value.Clone() }) }
+
+    fn CheckState(self) CheckState { cells.Read(self.cell, fn(data writerWindowData) CheckState { data.checkState }) }
+
+    fn SetCheckState(self, value CheckState) void { self.cell.Edit(fn(&data writerWindowData) void capture(value) { data.checkState = value }) }
+
+    fn CheckError(self) String { cells.Read(self.cell, fn(data writerWindowData) String { strings.Copy(data.checkError) }) }
+
+    fn SetCheckError(self, value String) void { self.cell.Edit(fn(&data writerWindowData) void capture(value) { data.checkError = strings.Copy(value) }) }
+
+    fn ExpectedFromPaste(self) bool { cells.Read(self.cell, fn(data writerWindowData) bool { data.expectedFromPaste }) }
+
+    fn SetExpectedFromPaste(self, value bool) void { self.cell.Edit(fn(&data writerWindowData) void capture(value) { data.expectedFromPaste = value }) }
+
+    fn Stack(self) sit.Stack { cells.Read(self.cell, fn(data writerWindowData) sit.Stack { values.Must(data.stack) }) }
+
+    fn SetStack(self, value sit.Stack) void { self.cell.Edit(fn(&data writerWindowData) void capture(value) { data.stack = .Some(value) }) }
+
+    fn ImageIcon(self) sit.Image { cells.Read(self.cell, fn(data writerWindowData) sit.Image { values.Must(data.imageIcon) }) }
+
+    fn SetImageIcon(self, value sit.Image) void { self.cell.Edit(fn(&data writerWindowData) void capture(value) { data.imageIcon = .Some(value) }) }
+
+    fn ImageName(self) sit.Label { cells.Read(self.cell, fn(data writerWindowData) sit.Label { values.Must(data.imageName) }) }
+
+    fn SetImageName(self, value sit.Label) void { self.cell.Edit(fn(&data writerWindowData) void capture(value) { data.imageName = .Some(value) }) }
+
+    fn ImageDetail(self) sit.Label { cells.Read(self.cell, fn(data writerWindowData) sit.Label { values.Must(data.imageDetail) }) }
+
+    fn SetImageDetail(self, value sit.Label) void { self.cell.Edit(fn(&data writerWindowData) void capture(value) { data.imageDetail = .Some(value) }) }
+
+    fn ImageProblem(self) sit.Label { cells.Read(self.cell, fn(data writerWindowData) sit.Label { values.Must(data.imageProblem) }) }
+
+    fn SetImageProblem(self, value sit.Label) void { self.cell.Edit(fn(&data writerWindowData) void capture(value) { data.imageProblem = .Some(value) }) }
+
+    fn DriveStack(self) sit.Stack { cells.Read(self.cell, fn(data writerWindowData) sit.Stack { values.Must(data.driveStack) }) }
+
+    fn SetDriveStack(self, value sit.Stack) void { self.cell.Edit(fn(&data writerWindowData) void capture(value) { data.driveStack = .Some(value) }) }
+
+    fn DriveGroup(self) sinty.PreferencesGroup { cells.Read(self.cell, fn(data writerWindowData) sinty.PreferencesGroup { values.Must(data.driveGroup) }) }
+
+    fn SetDriveGroup(self, value sinty.PreferencesGroup) void { self.cell.Edit(fn(&data writerWindowData) void capture(value) { data.driveGroup = .Some(value) }) }
+
+    fn NoDrives(self) sinty.StatusPage { cells.Read(self.cell, fn(data writerWindowData) sinty.StatusPage { values.Must(data.noDrives) }) }
+
+    fn SetNoDrives(self, value sinty.StatusPage) void { self.cell.Edit(fn(&data writerWindowData) void capture(value) { data.noDrives = .Some(value) }) }
+
+    fn DriveRows(self) cells.List<sit.WidgetRef> { cells.Read(self.cell, fn(data writerWindowData) cells.List<sit.WidgetRef> { data.driveRows.Clone() }) }
+
+    fn SetDriveRows(self, value cells.List<sit.WidgetRef>) void { self.cell.Edit(fn(&data writerWindowData) void capture(value) { data.driveRows = value.Clone() }) }
+
+    fn Checks(self) cells.Map<String, sit.CheckButton> { cells.Read(self.cell, fn(data writerWindowData) cells.Map<String, sit.CheckButton> { data.checks.Clone() }) }
+
+    fn SetChecks(self, value cells.Map<String, sit.CheckButton>) void { self.cell.Edit(fn(&data writerWindowData) void capture(value) { data.checks = value.Clone() }) }
+
+    fn FitLabel(self) sit.Label { cells.Read(self.cell, fn(data writerWindowData) sit.Label { values.Must(data.fitLabel) }) }
+
+    fn SetFitLabel(self, value sit.Label) void { self.cell.Edit(fn(&data writerWindowData) void capture(value) { data.fitLabel = .Some(value) }) }
+
+    fn CheckRow(self) sinty.ActionRow { cells.Read(self.cell, fn(data writerWindowData) sinty.ActionRow { values.Must(data.checkRow) }) }
+
+    fn SetCheckRow(self, value sinty.ActionRow) void { self.cell.Edit(fn(&data writerWindowData) void capture(value) { data.checkRow = .Some(value) }) }
+
+    fn CheckRing(self) sinty.CircularProgress { cells.Read(self.cell, fn(data writerWindowData) sinty.CircularProgress { data.checkRing }) }
+
+    fn SetCheckRing(self, value sinty.CircularProgress) void { self.cell.Edit(fn(&data writerWindowData) void capture(value) { data.checkRing = value }) }
+
+    fn CheckButton(self) sit.Button { cells.Read(self.cell, fn(data writerWindowData) sit.Button { values.Must(data.checkButton) }) }
+
+    fn SetCheckButton(self, value sit.Button) void { self.cell.Edit(fn(&data writerWindowData) void capture(value) { data.checkButton = .Some(value) }) }
+
+    fn CheckClear(self) sit.Button { cells.Read(self.cell, fn(data writerWindowData) sit.Button { values.Must(data.checkClear) }) }
+
+    fn SetCheckClear(self, value sit.Button) void { self.cell.Edit(fn(&data writerWindowData) void capture(value) { data.checkClear = .Some(value) }) }
+
+    fn CheckStop(self) sit.Button { cells.Read(self.cell, fn(data writerWindowData) sit.Button { values.Must(data.checkStop) }) }
+
+    fn SetCheckStop(self, value sit.Button) void { self.cell.Edit(fn(&data writerWindowData) void capture(value) { data.checkStop = .Some(value) }) }
+
+    fn PasteRow(self) sinty.EntryRow { cells.Read(self.cell, fn(data writerWindowData) sinty.EntryRow { values.Must(data.pasteRow) }) }
+
+    fn SetPasteRow(self, value sinty.EntryRow) void { self.cell.Edit(fn(&data writerWindowData) void capture(value) { data.pasteRow = .Some(value) }) }
+
+    fn ModeRow(self) sinty.SelectionRow { cells.Read(self.cell, fn(data writerWindowData) sinty.SelectionRow { values.Must(data.modeRow) }) }
+
+    fn SetModeRow(self, value sinty.SelectionRow) void { self.cell.Edit(fn(&data writerWindowData) void capture(value) { data.modeRow = .Some(value) }) }
+
+    fn Ring(self) sinty.CircularProgress { cells.Read(self.cell, fn(data writerWindowData) sinty.CircularProgress { data.ring }) }
+
+    fn SetRing(self, value sinty.CircularProgress) void { self.cell.Edit(fn(&data writerWindowData) void capture(value) { data.ring = value }) }
+
+    fn PhaseLabel(self) sit.Label { cells.Read(self.cell, fn(data writerWindowData) sit.Label { values.Must(data.phaseLabel) }) }
+
+    fn SetPhaseLabel(self, value sit.Label) void { self.cell.Edit(fn(&data writerWindowData) void capture(value) { data.phaseLabel = .Some(value) }) }
+
+    fn TargetLabel(self) sit.Label { cells.Read(self.cell, fn(data writerWindowData) sit.Label { values.Must(data.targetLabel) }) }
+
+    fn SetTargetLabel(self, value sit.Label) void { self.cell.Edit(fn(&data writerWindowData) void capture(value) { data.targetLabel = .Some(value) }) }
+
+    fn DetailLabel(self) sit.Label { cells.Read(self.cell, fn(data writerWindowData) sit.Label { values.Must(data.detailLabel) }) }
+
+    fn SetDetailLabel(self, value sit.Label) void { self.cell.Edit(fn(&data writerWindowData) void capture(value) { data.detailLabel = .Some(value) }) }
+
+    fn TaskGroup(self) sinty.PreferencesGroup { cells.Read(self.cell, fn(data writerWindowData) sinty.PreferencesGroup { values.Must(data.taskGroup) }) }
+
+    fn SetTaskGroup(self, value sinty.PreferencesGroup) void { self.cell.Edit(fn(&data writerWindowData) void capture(value) { data.taskGroup = .Some(value) }) }
+
+    fn TaskRows(self) cells.List<sit.WidgetRef> { cells.Read(self.cell, fn(data writerWindowData) cells.List<sit.WidgetRef> { data.taskRows.Clone() }) }
+
+    fn SetTaskRows(self, value cells.List<sit.WidgetRef>) void { self.cell.Edit(fn(&data writerWindowData) void capture(value) { data.taskRows = value.Clone() }) }
+
+    fn ResultPage(self) sinty.StatusPage { cells.Read(self.cell, fn(data writerWindowData) sinty.StatusPage { values.Must(data.resultPage) }) }
+
+    fn SetResultPage(self, value sinty.StatusPage) void { self.cell.Edit(fn(&data writerWindowData) void capture(value) { data.resultPage = .Some(value) }) }
+
+    fn ResultGroup(self) sinty.PreferencesGroup { cells.Read(self.cell, fn(data writerWindowData) sinty.PreferencesGroup { values.Must(data.resultGroup) }) }
+
+    fn SetResultGroup(self, value sinty.PreferencesGroup) void { self.cell.Edit(fn(&data writerWindowData) void capture(value) { data.resultGroup = .Some(value) }) }
+
+    fn ResultRows(self) cells.List<sit.WidgetRef> { cells.Read(self.cell, fn(data writerWindowData) cells.List<sit.WidgetRef> { data.resultRows.Clone() }) }
+
+    fn SetResultRows(self, value cells.List<sit.WidgetRef>) void { self.cell.Edit(fn(&data writerWindowData) void capture(value) { data.resultRows = value.Clone() }) }
+
+    fn AgainButton(self) sit.Button { cells.Read(self.cell, fn(data writerWindowData) sit.Button { values.Must(data.againButton) }) }
+
+    fn SetAgainButton(self, value sit.Button) void { self.cell.Edit(fn(&data writerWindowData) void capture(value) { data.againButton = .Some(value) }) }
+
+    fn RetryButton(self) sit.Button { cells.Read(self.cell, fn(data writerWindowData) sit.Button { values.Must(data.retryButton) }) }
+
+    fn SetRetryButton(self, value sit.Button) void { self.cell.Edit(fn(&data writerWindowData) void capture(value) { data.retryButton = .Some(value) }) }
+
+    fn WriteBubble(self) sit.Button { cells.Read(self.cell, fn(data writerWindowData) sit.Button { values.Must(data.writeBubble) }) }
+
+    fn SetWriteBubble(self, value sit.Button) void { self.cell.Edit(fn(&data writerWindowData) void capture(value) { data.writeBubble = .Some(value) }) }
+
+    fn OpenBubble(self) sit.Button { cells.Read(self.cell, fn(data writerWindowData) sit.Button { values.Must(data.openBubble) }) }
+
+    fn SetOpenBubble(self, value sit.Button) void { self.cell.Edit(fn(&data writerWindowData) void capture(value) { data.openBubble = .Some(value) }) }
+
+    fn CancelBubble(self) sit.Button { cells.Read(self.cell, fn(data writerWindowData) sit.Button { values.Must(data.cancelBubble) }) }
+
+    fn SetCancelBubble(self, value sit.Button) void { self.cell.Edit(fn(&data writerWindowData) void capture(value) { data.cancelBubble = .Some(value) }) }
+
+    fn BackBubble(self) sit.Button { cells.Read(self.cell, fn(data writerWindowData) sit.Button { values.Must(data.backBubble) }) }
+
+    fn SetBackBubble(self, value sit.Button) void { self.cell.Edit(fn(&data writerWindowData) void capture(value) { data.backBubble = .Some(value) }) }
+
+    fn RestoreBubble(self) sit.Button { cells.Read(self.cell, fn(data writerWindowData) sit.Button { values.Must(data.restoreBubble) }) }
+
+    fn SetRestoreBubble(self, value sit.Button) void { self.cell.Edit(fn(&data writerWindowData) void capture(value) { data.restoreBubble = .Some(value) }) }
+
+    fn RestoreStack(self) sit.Stack { cells.Read(self.cell, fn(data writerWindowData) sit.Stack { values.Must(data.restoreStack) }) }
+
+    fn SetRestoreStack(self, value sit.Stack) void { self.cell.Edit(fn(&data writerWindowData) void capture(value) { data.restoreStack = .Some(value) }) }
+
+    fn RestoreGroup(self) sinty.PreferencesGroup { cells.Read(self.cell, fn(data writerWindowData) sinty.PreferencesGroup { values.Must(data.restoreGroup) }) }
+
+    fn SetRestoreGroup(self, value sinty.PreferencesGroup) void { self.cell.Edit(fn(&data writerWindowData) void capture(value) { data.restoreGroup = .Some(value) }) }
+
+    fn RestoreNone(self) sinty.StatusPage { cells.Read(self.cell, fn(data writerWindowData) sinty.StatusPage { values.Must(data.restoreNone) }) }
+
+    fn SetRestoreNone(self, value sinty.StatusPage) void { self.cell.Edit(fn(&data writerWindowData) void capture(value) { data.restoreNone = .Some(value) }) }
+
+    fn RestoreRows(self) cells.List<sit.WidgetRef> { cells.Read(self.cell, fn(data writerWindowData) cells.List<sit.WidgetRef> { data.restoreRows.Clone() }) }
+
+    fn SetRestoreRows(self, value cells.List<sit.WidgetRef>) void { self.cell.Edit(fn(&data writerWindowData) void capture(value) { data.restoreRows = value.Clone() }) }
+
+    fn RestoreId(self) Option<String> { cells.Read(self.cell, fn(data writerWindowData) Option<String> { cells.CopyOption(data.restoreId) }) }
+
+    fn SetRestoreId(self, value Option<String>) void { self.cell.Edit(fn(&data writerWindowData) void capture(value) { data.restoreId = cells.CopyOption(value) }) }
+
+    fn FsRow(self) sinty.SelectionRow { cells.Read(self.cell, fn(data writerWindowData) sinty.SelectionRow { values.Must(data.fsRow) }) }
+
+    fn SetFsRow(self, value sinty.SelectionRow) void { self.cell.Edit(fn(&data writerWindowData) void capture(value) { data.fsRow = .Some(value) }) }
+
+    fn LabelRow(self) sinty.EntryRow { cells.Read(self.cell, fn(data writerWindowData) sinty.EntryRow { values.Must(data.labelRow) }) }
+
+    fn SetLabelRow(self, value sinty.EntryRow) void { self.cell.Edit(fn(&data writerWindowData) void capture(value) { data.labelRow = .Some(value) }) }
+
+    fn ExfatAvailable(self) bool { cells.Read(self.cell, fn(data writerWindowData) bool { data.exfatAvailable }) }
+
+    fn SetExfatAvailable(self, value bool) void { self.cell.Edit(fn(&data writerWindowData) void capture(value) { data.exfatAvailable = value }) }
+
+    fn Stopped(self) bool { cells.Read(self.cell, fn(data writerWindowData) bool { data.stopped }) }
+
+    fn SetStopped(self, value bool) void { self.cell.Edit(fn(&data writerWindowData) void capture(value) { data.stopped = value }) }
+
+    fn LauncherFraction(self) f64 { cells.Read(self.cell, fn(data writerWindowData) f64 { data.launcherFraction }) }
+
+    fn SetLauncherFraction(self, value f64) void { self.cell.Edit(fn(&data writerWindowData) void capture(value) { data.launcherFraction = value }) }
+
+    fn BuildWelcome(self) sit.WidgetRef {
+        const wp = sinty.NewWelcomePage("", "", "")
+        wp.SetAppIconName("dev.sinty.drivewriter")
+        wp.SetTitle(tr("Drive Writer"))
+        wp.SetSubtitle(tr("Write a disk image to a USB drive or memory card, ready to start a computer from it"))
+        const owner = self.Clone()
+        wp.AddAction("media-optical", tr("Choose Image"), tr("An .iso, .img or compressed image, or drop it here"), fn() void capture($owner) {
+            owner.ChooseImage()
+        })
+        const owner2 = self.Clone()
+        wp.AddAction("drive-removable-media", tr("Restore a Drive"), tr("Erase a drive that holds an image and make it usable for files again"), fn() void capture($owner2) {
+            owner2.ShowRestore()
+        })
+        return wp.AsWidget()
+    }
+
+    fn BuildSetup(self) sit.WidgetRef {
+        const box = sit.NewBox(sit.Orientation.Vertical, 18)
+        box.SetMarginTop(24)
+        box.SetMarginBottom(32)
+        box.SetMarginStart(24)
+        box.SetMarginEnd(24)
+        const head = sit.NewBox(sit.Orientation.Horizontal, 16)
+        self.SetImageIcon(sit.NewImage())
+        self.ImageIcon().SetPixelSize(64)
+        self.ImageIcon().SetValign(sit.Align.Center)
+        head.Append(self.ImageIcon())
+        const textsValue = sit.NewBox(sit.Orientation.Vertical, 4)
+        textsValue.SetValign(sit.Align.Center)
+        textsValue.SetHexpand(true)
+        self.SetImageName(sit.NewLabel(""))
+        self.ImageName().SetXalign(0)
+        self.ImageName().SetWrap(true)
+        self.ImageName().SetWrapMode(sit.WrapMode.WordChar)
+        self.ImageName().AddCssClass("title-2")
+        textsValue.Append(self.ImageName())
+        self.SetImageDetail(sit.NewLabel(""))
+        self.ImageDetail().SetXalign(0)
+        self.ImageDetail().SetWrap(true)
+        self.ImageDetail().AddCssClass("dim-label")
+        textsValue.Append(self.ImageDetail())
+        head.Append(textsValue)
+        box.Append(head)
+        self.SetImageProblem(sit.NewLabel(""))
+        self.ImageProblem().SetXalign(0)
+        self.ImageProblem().SetWrap(true)
+        self.ImageProblem().AddCssClass("error")
+        self.ImageProblem().SetVisible(false)
+        box.Append(self.ImageProblem())
+        self.SetDriveStack(sit.NewStack())
+        self.DriveStack().SetVhomogeneous(false)
+        self.SetDriveGroup(sinty.NewDescribedPreferencesGroup(tr("Drives"), tr("Erases every selected drive.")))
+        discard self.DriveStack().AddNamed(self.DriveGroup().AsWidget(), "list")
+        self.SetNoDrives(sinty.NewStatusPage("", "", ""))
+        self.NoDrives().SetIconName("drive-removable-media-symbolic")
+        discard self.DriveStack().AddNamed(self.NoDrives().Root, "none")
+        box.Append(self.DriveStack())
+        self.SetFitLabel(sit.NewLabel(""))
+        self.FitLabel().SetXalign(0)
+        self.FitLabel().SetWrap(true)
+        self.FitLabel().AddCssClass("dim-label")
+        self.FitLabel().AddCssClass("caption")
+        self.FitLabel().SetVisible(false)
+        box.Append(self.FitLabel())
+        const checkGroup = sinty.NewDescribedPreferencesGroup(tr("Checksum"), tr("Compare the image with the checksum published next to it before writing."))
+        const row = sinty.NewActionRow(tr("No Checksum"), "")
+        row.SetIconName("dialog-question-symbolic")
+        self.SetCheckRow(row)
+        self.CheckRow().Row.SetActivatable(false)
+        self.SetCheckRing(sinty.NewCircularProgress(28))
+        self.CheckRing().Widget.SetVisible(false)
+        self.CheckRow().AddSuffix(self.CheckRing().Widget)
+        self.SetCheckStop(sit.NewButtonFromIconName("process-stop-symbolic"))
+        self.CheckStop().AddCssClass("flat")
+        self.CheckStop().SetTooltipText(tr("Stop Checking"))
+        self.CheckStop().SetValign(sit.Align.Center)
+        const owner = self.Clone()
+        discard self.CheckStop().OnClicked(fn() void capture($owner) {
+            if !owner.HashJob().IsNull() && !owner.Busy() {
+                owner.HashJob().Cancellable().Cancel()
+            }
+        })
+        self.CheckRow().AddSuffix(self.CheckStop())
+        self.SetCheckButton(sit.NewButtonWithLabel(tr("Check Now")))
+        self.CheckButton().AddCssClass("pill")
+        self.CheckButton().SetValign(sit.Align.Center)
+        const owner3 = self.Clone()
+        discard self.CheckButton().OnClicked(fn() void capture($owner3) {
+            const owner2 = owner3.Clone()
+            fibers.Start(fn() void capture($owner2) {
+                owner2.CheckNow()
+            })
+        })
+        self.CheckRow().AddSuffix(self.CheckButton())
+        self.SetCheckClear(sit.NewButtonFromIconName("edit-clear-symbolic"))
+        self.CheckClear().AddCssClass("flat")
+        self.CheckClear().SetTooltipText(tr("Forget This Checksum"))
+        self.CheckClear().SetValign(sit.Align.Center)
+        const owner4 = self.Clone()
+        discard self.CheckClear().OnClicked(fn() void capture($owner4) {
+            owner4.PasteRow().Entry.SetText("")
+            owner4.ApplyExpected(NoExpectedHash(), false)
+        })
+        self.CheckRow().AddSuffix(self.CheckClear())
+        checkGroup.AddRow(self.CheckRow().AsWidget())
+        self.SetPasteRow(sinty.NewEntryRow(tr("Paste a Checksum"), ""))
+        self.PasteRow().Action().SetSubtitle(tr("The SHA-256 value from the download page, or the lines of a SHA256SUMS file"))
+        const owner5 = self.Clone()
+        discard self.PasteRow().OnChanged(fn() void capture($owner5) {
+            owner5.OnPaste()
+        })
+        checkGroup.AddRow(self.PasteRow().AsWidget())
+        const row2 = sinty.NewActionRow(tr("Choose a Checksum File…"), tr("A SHA256SUMS, CHECKSUM or .sha256 file"))
+        row2.SetIconName("document-open-symbolic")
+        const fileRow = row2
+        const owner6 = self.Clone()
+        discard fileRow.OnActivated(fn() void capture($owner6) {
+            owner6.ChooseChecksum()
+        })
+        checkGroup.AddRow(fileRow.AsWidget())
+        box.Append(checkGroup.AsWidget())
+        const options = sinty.NewPreferencesGroup("")
+        const verify = sinty.NewSwitchRow(tr("Check the Drive After Writing"), tr("Reads everything back and compares it with the image"), self.Settings().Verify())
+        const owner7 = self.Clone()
+        discard verify.Switch.OnNotify("active", fn() void capture($owner7, verify) {
+            owner7.Settings().SetVerify(verify.GetActive())
+        })
+        const owner8 = self.Clone()
+        discard self.Settings().OnNotify("verify", fn() void capture(verify, $owner8) {
+            verify.SetActive(owner8.Settings().Verify())
+        })
+        options.AddRow(verify.AsWidget())
+        const parallelLabel = tr("At Once")
+        const sequentialLabel = tr("One by One")
+        self.SetModeRow(sinty.NewSelectionRow(tr("Several Drives"), values.PlainTexts(cells.TextsOf([strings.Copy(parallelLabel), strings.Copy(sequentialLabel)])), strings.Copy(parallelLabel) if self.Settings().Parallel() else strings.Copy(sequentialLabel)))
+        const owner9 = self.Clone()
+        const parallelLabel2 = strings.Copy(parallelLabel)
+        discard self.ModeRow().OnSelected(fn(item String) void capture($owner9, $parallelLabel2) {
+            owner9.Settings().SetParallel(strings.Equal(item, parallelLabel2))
+            owner9.SyncModeRow()
+        })
+        const owner10 = self.Clone()
+        const parallelLabel3 = strings.Copy(parallelLabel)
+        const sequentialLabel2 = strings.Copy(sequentialLabel)
+        discard self.Settings().OnNotify("parallel", fn() void capture($owner10, $parallelLabel3, $sequentialLabel2) {
+            owner10.ModeRow().SetCurrentValue(strings.Copy(parallelLabel3) if owner10.Settings().Parallel() else strings.Copy(sequentialLabel2))
+            owner10.SyncModeRow()
+        })
+        options.AddRow(self.ModeRow().AsWidget())
+        box.Append(options.AsWidget())
+        self.SyncModeRow()
+        self.UpdateCheckRow()
+        const scroll = sit.NewScrolledWindow()
+        const policy = scroll.GetPolicy()
+        scroll.SetPolicy(sit.PolicyType.Never, policy.VscrollbarPolicy)
+        scroll.SetVexpand(true)
+        scroll.SetChild(sinty.NewClamp(box, 600))
+        sinty.ApplyViewEdge(scroll)
+        return scroll.AsWidget()
+    }
+
+    fn BuildRestore(self) sit.WidgetRef {
+        const box = sit.NewBox(sit.Orientation.Vertical, 18)
+        box.SetMarginTop(24)
+        box.SetMarginBottom(32)
+        box.SetMarginStart(24)
+        box.SetMarginEnd(24)
+        const head = sit.NewBox(sit.Orientation.Horizontal, 16)
+        const icon = sit.NewImageFromIconName("drive-removable-media")
+        icon.SetPixelSize(64)
+        icon.SetValign(sit.Align.Center)
+        head.Append(icon)
+        const textsValue = sit.NewBox(sit.Orientation.Vertical, 4)
+        textsValue.SetValign(sit.Align.Center)
+        textsValue.SetHexpand(true)
+        const title = sit.NewLabel(tr("Restore a Drive"))
+        title.SetXalign(0)
+        title.AddCssClass("title-2")
+        textsValue.Append(title)
+        const about = sit.NewLabel(tr("Erases a drive written with an image and creates one empty partition."))
+        about.SetXalign(0)
+        about.SetWrap(true)
+        about.AddCssClass("dim-label")
+        textsValue.Append(about)
+        head.Append(textsValue)
+        box.Append(head)
+        self.SetRestoreStack(sit.NewStack())
+        self.RestoreStack().SetVhomogeneous(false)
+        self.SetRestoreGroup(sinty.NewDescribedPreferencesGroup(tr("Drive"), tr("Erases the selected drive.")))
+        discard self.RestoreStack().AddNamed(self.RestoreGroup().AsWidget(), "list")
+        self.SetRestoreNone(sinty.NewStatusPage("", "", ""))
+        self.RestoreNone().SetIconName("drive-removable-media-symbolic")
+        discard self.RestoreStack().AddNamed(self.RestoreNone().Root, "none")
+        box.Append(self.RestoreStack())
+        const formatGroup = sinty.NewPreferencesGroup(tr("New Format"))
+        self.SetFsRow(sinty.NewSelectionRow(tr("Format"), values.PlainTexts(cells.TextsOf(["FAT32", "exFAT"])), "FAT32"))
+        const owner = self.Clone()
+        discard self.FsRow().OnSelected(fn(valueValue String) void capture($owner) {
+            owner.SyncRestore()
+        })
+        formatGroup.AddRow(self.FsRow().AsWidget())
+        self.SetLabelRow(sinty.NewEntryRow(tr("Name"), ""))
+        self.LabelRow().Entry.SetText("USB DRIVE")
+        const owner2 = self.Clone()
+        discard self.LabelRow().OnChanged(fn() void capture($owner2) {
+            owner2.SyncRestore()
+        })
+        const owner3 = self.Clone()
+        discard self.LabelRow().Entry.OnActivate(fn() void capture($owner3) {
+            if owner3.RestoreBubble().GetSensitive() {
+                owner3.ConfirmRestore()
+            }
+        })
+        formatGroup.AddRow(self.LabelRow().AsWidget())
+        box.Append(formatGroup.AsWidget())
+        const scroll = sit.NewScrolledWindow()
+        const policy = scroll.GetPolicy()
+        scroll.SetPolicy(sit.PolicyType.Never, policy.VscrollbarPolicy)
+        scroll.SetVexpand(true)
+        scroll.SetChild(sinty.NewClamp(box, 600))
+        sinty.ApplyViewEdge(scroll)
+        return scroll.AsWidget()
+    }
+
+    fn BuildProgress(self) sit.WidgetRef {
+        const box = sit.NewBox(sit.Orientation.Vertical, 14)
+        box.SetValign(sit.Align.Center)
+        box.SetHalign(sit.Align.Center)
+        box.SetMarginStart(24)
+        box.SetMarginEnd(24)
+        box.SetMarginTop(24)
+        box.SetMarginBottom(24)
+        self.SetRing(sinty.NewCircularProgress(168))
+        self.Ring().Widget.AddCssClass("drivewriter-ring")
+        self.Ring().Widget.SetMarginBottom(12)
+        self.Ring().Widget.SetHalign(sit.Align.Center)
+        box.Append(self.Ring().Widget)
+        self.SetPhaseLabel(sit.NewLabel(""))
+        self.PhaseLabel().AddCssClass("title-2")
+        box.Append(self.PhaseLabel())
+        self.SetTargetLabel(sit.NewLabel(""))
+        self.TargetLabel().SetWrap(true)
+        self.TargetLabel().SetJustify(sit.Justification.Center)
+        self.TargetLabel().SetMaxWidthChars(48)
+        box.Append(self.TargetLabel())
+        self.SetDetailLabel(sit.NewLabel(""))
+        self.DetailLabel().AddCssClass("dim-label")
+        self.DetailLabel().AddCssClass("drivewriter-numbers")
+        self.DetailLabel().SetWrap(true)
+        self.DetailLabel().SetJustify(sit.Justification.Center)
+        box.Append(self.DetailLabel())
+        self.SetTaskGroup(sinty.NewPreferencesGroup(""))
+        const place = self.TaskGroup().AsWidget()
+        place.SetSizeRequest(480, place.GetSizeRequest()[1])
+        self.TaskGroup().Root.SetMarginTop(8)
+        self.TaskGroup().Root.SetVisible(false)
+        box.Append(self.TaskGroup().AsWidget())
+        const hint = sit.NewLabel(tr("Keep the drives connected until this is done."))
+        hint.AddCssClass("dim-label")
+        hint.AddCssClass("caption")
+        hint.SetMarginTop(12)
+        box.Append(hint)
+        const scroll = sit.NewScrolledWindow()
+        const policy = scroll.GetPolicy()
+        scroll.SetPolicy(sit.PolicyType.Never, policy.VscrollbarPolicy)
+        scroll.SetChild(box)
+        return scroll.AsWidget()
+    }
+
+    fn BuildResult(self) sit.WidgetRef {
+        self.SetResultPage(sinty.NewStatusPage("", "", ""))
+        const content = sit.NewBox(sit.Orientation.Vertical, 12)
+        self.SetResultGroup(sinty.NewPreferencesGroup(""))
+        const place = self.ResultGroup().AsWidget()
+        place.SetSizeRequest(420, place.GetSizeRequest()[1])
+        self.ResultGroup().Root.SetHalign(sit.Align.Center)
+        self.ResultGroup().Root.SetVisible(false)
+        content.Append(self.ResultGroup().AsWidget())
+        const buttons = sit.NewBox(sit.Orientation.Horizontal, 12)
+        buttons.SetHalign(sit.Align.Center)
+        buttons.SetMarginTop(12)
+        self.SetRetryButton(sit.NewButtonWithLabel(tr("Try Again")))
+        self.RetryButton().AddCssClass("pill")
+        const owner = self.Clone()
+        discard self.RetryButton().OnClicked(fn() void capture($owner) {
+            if owner.ReturnPage() == "restore" {
+                owner.ShowRestore()
+            } else {
+                owner.ShowSetup()
+            }
+        })
+        buttons.Append(self.RetryButton())
+        self.SetAgainButton(sit.NewButtonWithLabel(tr("Write Another Image")))
+        self.AgainButton().AddCssClass("pill")
+        self.AgainButton().AddCssClass("suggested-action")
+        const owner2 = self.Clone()
+        discard self.AgainButton().OnClicked(fn() void capture($owner2) {
+            owner2.SetImage(NoImageInfo())
+            owner2.Chosen().Clear()
+            owner2.ApplyExpected(NoExpectedHash(), false)
+            owner2.Stack().SetVisibleChildName("welcome")
+            owner2.Sync()
+            owner2.ChooseImage()
+        })
+        buttons.Append(self.AgainButton())
+        content.Append(buttons)
+        self.ResultPage().SetChild(.Some(content.AsWidget()))
+        return self.ResultPage().AsWidget()
+    }
+
+    fn ConnectUdisks(self) void {
+        var failure Option<values.Fault> = .None
+        while true {
+            const got = UDisksClientCreate() else fault {
+                failure = .Some(fault)
+                break
+            }
+            self.SetClient(got.Clone())
+            const owner = self.Clone()
+            discard self.Client().OnChanged(fn() void capture($owner) { discard owner.OnDrivesChanged() })
+            self.SetExfatAvailable(self.Client().CanFormat(FileSystemKind.Exfat))
+            break
+        }
+        match failure {
+            Some(e): {
+                self.SetClient(NoUDisksClient())
+                self.SetClientError(strings.Copy(e.Message))
+            }
+            None: {}
+        }
+        self.SetClientLoading(false)
+        self.RebuildDrives()
+        self.RebuildRestore()
+    }
+
+    fn OnDrivesChanged(self) void {
+        if self.Busy() {
+            for t in self.Tasks().Items() {
+                if t.Finished() || t.Job().IsNull() || self.Client().Present(t.Target()) continue
+                t.SetRemoved(true)
+                t.Job().Cancel()
+            }
+            return
+        }
+        self.RebuildDrives()
+        self.RebuildRestore()
+    }
+
+    fn ChooseImage(self) void {
+        if self.Busy() return
+        const dialog = sit.NewFileDialog()
+        dialog.SetTitle(tr("Choose Disk Image"))
+        const filters = sinty.NewFileFilters()
+        const images = sit.NewFileFilter()
+        images.SetName(tr("Disk Images"))
+        for s in cells.TextsOf(["iso", "img", "raw", "bin", "xz", "gz", "zst"]).Items() {
+            images.AddSuffix(s)
+        }
+        images.AddMimeType("application/x-cd-image")
+        images.AddMimeType("application/x-raw-disk-image")
+        images.AddMimeType("application/x-raw-disk-image-xz-compressed")
+        filters.Add(images)
+        const all = sit.NewFileFilter()
+        all.SetName(tr("All Files"))
+        all.AddPattern("*")
+        filters.Add(all)
+        filters.Apply(dialog)
+        dialog.SetDefaultFilter(images)
+        const downloads = gio.GetUserSpecialDir(gio.UserDirectory.Download)
+        if !downloads.IsNone() {
+            dialog.SetInitialFolder(cells.OrEmpty(downloads))
+        }
+        const owner = self.Clone()
+        fibers.Start(fn() void capture(dialog, $owner) {
+            const file = appcore.ChooseOpen(.Some(owner.base().Window), dialog) else { return }
+            owner.OpenImage(file)
+        })
+    }
+
+    fn OpenImage(self, file platform.File) void {
+        if self.Busy() return
+        const info = NewImageInfo(file)
+        var failure Option<values.Fault> = .None
+        while true {
+            const done = info.Inspect() else fault {
+                failure = .Some(fault)
+                break
+            }
+            discard done
+            break
+        }
+        match failure {
+            Some(e): {
+                self.ShowError(tr("The Image Cannot Be Opened"), e.Message)
+                return
+            }
+            None: {}
+        }
+        self.ApplyImage(info)
+    }
+
+    fn ApplyImage(self, info ImageInfo) void {
+        const file = info.File()
+        self.SetImage(info.Clone())
+        const icon = self.ImageIcon()
+        match gio.FileQueryContentInfo(cells.OrEmpty(file.GetPath())) {
+            Some($found): { icon.SetFromGicon(found.Icon) }
+            None: { icon.SetFromIconName(sinty.LargeIconName("media-optical-symbolic")) }
+        }
+        self.ImageName().SetLabel(info.Name())
+        self.ImageDetail().SetLabel(WriterWindowDescribeImage(info))
+        self.ImageProblem().SetLabel(cells.Or(info.Problem(), ""))
+        self.ImageProblem().SetVisible(!info.Problem().IsNone())
+        self.PasteRow().Entry.SetText("")
+        self.ApplyExpected(SidecarFind(file) if info.Problem().IsNone() else NoExpectedHash(), false)
+        self.ShowSetup()
+    }
+
+    fn ApplyExpected(self, hash ExpectedHash, fromPaste bool) void {
+        if !self.HashJob().IsNull() && !self.Busy() {
+            self.HashJob().Cancellable().Cancel()
+        }
+        self.SetExpected(hash.Clone())
+        self.SetExpectedFromPaste(fromPaste && !hash.IsNull())
+        self.SetCheckState(CheckState.Ready if !hash.IsNull() else CheckState.None)
+        self.SetCheckError("")
+        self.UpdateCheckRow()
+        self.Sync()
+    }
+
+    fn OnPaste(self) void {
+        const text = cells.Strip(self.PasteRow().Entry.GetText())
+        if text == "" {
+            if self.ExpectedFromPaste() {
+                self.ApplyExpected(NoExpectedHash(), false)
+            }
+            self.PasteRow().Action().SetSubtitle(tr("The SHA-256 value from the download page, or the lines of a SHA256SUMS file"))
+            return
+        }
+        if self.Image().IsNull() return
+        var failure Option<values.Fault> = .None
+        while true {
+            const got = ChecksumListParse(text) else fault {
+                failure = .Some(fault)
+                break
+            }
+            const list = got.Clone()
+            const got2 = list.ExpectedFor(self.Image().Name(), tr("the pasted text")) else fault {
+                failure = .Some(fault)
+                break
+            }
+            self.ApplyExpected(got2, true)
+            self.PasteRow().Action().SetSubtitle(tr("Checksum read"))
+            break
+        }
+        match failure {
+            Some(raised): {
+                if raised.Matches("Singularity.Apps.DriveWriter.ChecksumError") {
+                    const e = raised.Clone()
+                    self.PasteRow().Action().SetSubtitle(i18n.Fill1(tr("The pasted lines do not list %s."), self.Image().Name()) if e.Matches("Singularity.Apps.DriveWriter.ChecksumError.NOT_LISTED") else tr("This is not a SHA-256 checksum. It has 64 letters and digits."))
+                } else {
+                }
+            }
+            None: {}
+        }
+    }
+
+    fn ChooseChecksum(self) void {
+        if self.Busy() || self.Image().IsNull() return
+        const dialog = sit.NewFileDialog()
+        dialog.SetTitle(tr("Choose Checksum File"))
+        const filters = sinty.NewFileFilters()
+        const sums = sit.NewFileFilter()
+        sums.SetName(tr("Checksum Files"))
+        for p in cells.TextsOf(["*.sha256", "*.sha256sum", "*.sha512", "*SHA256SUMS*", "*sha256sums*", "*SHA512SUMS*", "*CHECKSUM*", "*.txt"]).Items() {
+            sums.AddPattern(p)
+        }
+        filters.Add(sums)
+        const all = sit.NewFileFilter()
+        all.SetName(tr("All Files"))
+        all.AddPattern("*")
+        filters.Add(all)
+        filters.Apply(dialog)
+        dialog.SetDefaultFilter(sums)
+        const parent = self.Image().File().GetParent()
+        if !parent.IsNull() {
+            dialog.SetInitialFolder(cells.OrEmpty(parent.GetPath()))
+        }
+        const owner = self.Clone()
+        fibers.Start(fn() void capture(dialog, $owner) {
+            const file = appcore.ChooseOpen(.Some(owner.base().Window), dialog) else { return }
+            owner.LoadChecksumFile(file)
+        })
+    }
+
+    fn LoadChecksumFile(self, file platform.File) void {
+        if self.Image().IsNull() return
+        var failure Option<values.Fault> = .None
+        while true {
+            const got = platform.QueryInfo(file, true) else fault {
+                failure = .Some(fault)
+                break
+            }
+            const info = got.Clone()
+            if info.GetSize() > i64.From(4 * 1024 * 1024) {
+                failure = .Some(values.NewFault("Singularity.Apps.DriveWriter.ChecksumError.INVALID", tr("The checksum file is too large.")))
+                break
+            }
+            var data = values.NoOctets()
+            const got2 = file.LoadContents() else fault {
+                failure = .Some(fault)
+                break
+            }
+            data = got2
+            const text = data.Text()
+            if !values.IsUtf8(text) {
+                failure = .Some(values.NewFault("Singularity.Apps.DriveWriter.ChecksumError.INVALID", tr("The file is not a text file.")))
+                break
+            }
+            const got3 = ChecksumListParse(text) else fault {
+                failure = .Some(fault)
+                break
+            }
+            const list = got3.Clone()
+            self.PasteRow().Entry.SetText("")
+            const got4 = list.ExpectedFor(self.Image().Name(), cells.Or(file.GetBasename(), "")) else fault {
+                failure = .Some(fault)
+                break
+            }
+            self.ApplyExpected(got4, false)
+            break
+        }
+        match failure {
+            Some(e): {
+                self.ShowError(tr("The Checksum Cannot Be Used"), e.Message)
+            }
+            None: {}
+        }
+    }
+
+    fn UpdateCheckRow(self) void {
+        self.CheckRing().Widget.SetVisible(self.CheckState() == CheckState.Checking)
+        self.CheckStop().SetVisible(self.CheckState() == CheckState.Checking && !self.Busy())
+        self.CheckButton().SetVisible(!self.Expected().IsNull() && (self.CheckState() == CheckState.Ready || self.CheckState() == CheckState.Failed) && !self.Busy())
+        self.CheckClear().SetVisible(!self.Expected().IsNull() && self.CheckState() != CheckState.Checking && !self.Busy())
+        self.Enable("check-image", self.Stack().GetVisibleChildName() == "setup" && !self.Busy() && !self.Expected().IsNull() && self.CheckState() != CheckState.Checking)
+        const subject = self.CheckState()
+        match subject {
+            Ready: {
+                self.CheckRow().SetTitle(i18n.Fill2(tr("%s from %s"), self.Expected().Algorithm(), self.Expected().Source()))
+                self.CheckRow().SetSubtitle(i18n.Fill1(tr("%s, compared before writing"), WriterWindowShortHash(self.Expected().Hex())))
+                self.CheckRow().SetIconName("dialog-information-symbolic")
+            }
+            Checking: {
+                self.CheckRow().SetTitle(tr("Checking the Image"))
+                self.CheckRow().SetIconName("dialog-information-symbolic")
+            }
+            Match: {
+                self.CheckRow().SetTitle(tr("The Image Matches Its Checksum"))
+                self.CheckRow().SetSubtitle(i18n.Fill2(tr("%s from %s"), self.Expected().Algorithm(), self.Expected().Source()))
+                self.CheckRow().SetIconName("emblem-ok-symbolic")
+            }
+            Mismatch: {
+                self.CheckRow().SetTitle(tr("The Image Does Not Match Its Checksum"))
+                self.CheckRow().SetSubtitle(tr("The image may be damaged or altered. Download it again, or check that the checksum matches this image."))
+                self.CheckRow().SetIconName("dialog-error-symbolic")
+            }
+            Failed: {
+                self.CheckRow().SetTitle(tr("The Image Could Not Be Checked"))
+                self.CheckRow().SetSubtitle(self.CheckError())
+                self.CheckRow().SetIconName("dialog-warning-symbolic")
+            }
+            _: {
+                self.CheckRow().SetTitle(tr("No Checksum"))
+                self.CheckRow().SetSubtitle(tr("Paste the checksum from the download page, or choose its checksum file."))
+                self.CheckRow().SetIconName("dialog-question-symbolic")
+            }
+        }
+    }
+
+    fn OnHashTick(self, job HashJob, onPage bool) void {
+        const done = job.Progress()
+        const fraction = numeric.Clamp(values.RealOfU64(done) / values.RealOfU64(job.Total()), 0.0, 1.0) if job.Total() > 0 else 0.0
+        if onPage {
+            self.showFraction(fraction)
+            self.Ring().SetLabel(format.I32(values.IntOfF64(numeric.Floor(fraction * 100.0))) + "%")
+            self.DetailLabel().SetLabel(i18n.Fill2(tr("%s of %s checked"), FormatSize(done), FormatSize(job.Total())))
+        } else {
+            self.CheckRing().SetFraction(fraction)
+            self.CheckRow().SetSubtitle(i18n.Fill2(tr("%s of %s checked"), FormatSize(done), FormatSize(job.Total())))
+        }
+    }
+
+    fn RunCheck(self, onPage bool) bool {
+        if self.Expected().IsNull() || self.Image().IsNull() return true
+        const job = NewHashJob()
+        self.SetHashJob(job.Clone())
+        self.SetCheckState(CheckState.Checking)
+        self.CheckRing().SetFraction(0.0)
+        self.UpdateCheckRow()
+        const owner = self.Clone()
+        const job2 = job.Clone()
+        const ticker = sit.AddTimeout(0, 250, fn() bool capture($owner, $job2, onPage) {
+            owner.OnHashTick(job2, onPage)
+            return true
+        })
+        var cancelled = false
+        var failure Option<values.Fault> = .None
+        while true {
+            const got = job.Run(self.Image().File(), self.Expected().Kind()) else fault {
+                failure = .Some(fault)
+                break
+            }
+            const actual = strings.Copy(got)
+            self.SetCheckState(CheckState.Match if self.Expected().Matches(actual) else CheckState.Mismatch)
+            break
+        }
+        match failure {
+            Some(e): {
+                cancelled = e.Matches("GLib.IOError.CANCELLED")
+                self.SetCheckState(CheckState.Ready if cancelled else CheckState.Failed)
+                self.SetCheckError(strings.Copy(e.Message))
+            }
+            None: {}
+        }
+        discard sit.RemoveSource(ticker)
+        if self.HashJob().Same(job) {
+            self.SetHashJob(NoHashJob())
+        }
+        self.UpdateCheckRow()
+        self.Sync()
+        return !cancelled && self.CheckState() == CheckState.Match
+    }
+
+    fn CheckNow(self) void {
+        if self.Busy() || self.Expected().IsNull() || self.CheckState() == CheckState.Checking return
+        discard self.RunCheck(false)
+    }
+
+    fn ShowSetup(self) void {
+        self.Stack().SetVisibleChildName("setup" if !self.Image().IsNull() else "welcome")
+        self.RebuildDrives()
+    }
+
+    fn ShowRestore(self) void {
+        if self.Busy() return
+        const current = self.Stack().GetVisibleChildName()
+        if current != "restore" && current != "result" {
+            self.SetReturnPage(strings.Copy(current))
+        } else {
+            if current == "result" {
+                self.SetReturnPage("setup" if !self.Image().IsNull() else "welcome")
+            }
+        }
+        self.Stack().SetVisibleChildName("restore")
+        self.RebuildRestore()
+        self.Sync()
+    }
+
+    fn LeaveRestore(self) void {
+        if self.Busy() return
+        self.Stack().SetVisibleChildName("setup" if self.ReturnPage() == "setup" && !self.Image().IsNull() else "welcome")
+        if self.Stack().GetVisibleChildName() == "setup" {
+            self.RebuildDrives()
+        }
+        self.Sync()
+    }
+
+    fn PrepareMove(self) Result<bool, values.Fault> {
+        if self.Busy() {
+            return .Err(values.NewFault("Singularity.Migration.MigrationError.UNSUPPORTED", tr("Drive Writer is writing to a drive. Move it when the drive is ready.")))
+        }
+        if self.CheckState() == CheckState.Checking {
+            return .Err(values.NewFault("Singularity.Migration.MigrationError.UNSUPPORTED", tr("Drive Writer is checking the image. Move it when the check is done.")))
+        }
+        .Ok(true)
+    }
+
+    fn IsUnused(self) bool {
+        return self.Image().IsNull() && !self.Busy()
+    }
+
+    fn MigrationFiles(self) cells.List<String> {
+        if self.Image().IsNull() return cells.Texts()
+        const moved = self.Image().File()
+        return cells.TextsOf([sinty.MigrationPortablePath(cells.Or(moved.GetPath(), moved.GetUri()))])
+    }
+
+    fn SaveMigration(self) appcore.Variant {
+        const d = appcore.NewVariantDict(appcore.NoVariant())
+        d.InsertValue("page", appcore.VariantString(self.Stack().GetVisibleChildName()))
+        d.InsertValue("return-page", appcore.VariantString(self.ReturnPage()))
+        var chosen String = ""
+        if !self.Image().IsNull() {
+            const moved = self.Image().File()
+            chosen = sinty.MigrationPortablePath(cells.Or(moved.GetPath(), moved.GetUri()))
+        } else {
+            chosen = ""
+        }
+        d.InsertValue("image", appcore.VariantString(chosen))
+        d.InsertValue("paste", appcore.VariantString(self.PasteRow().Entry.GetText()))
+        if !self.Expected().IsNull() {
+            d.InsertValue("expected", appcore.VariantTuple(appcore.VariantsOf([appcore.VariantInt32(checksumKindNumber(self.Expected().Kind())), appcore.VariantString(self.Expected().Hex()), appcore.VariantString(self.Expected().Source()), appcore.VariantBoolean(self.ExpectedFromPaste())])))
+        }
+        d.InsertValue("check", appcore.VariantTuple(appcore.VariantsOf([appcore.VariantInt32(self.CheckState().Value()), appcore.VariantString(self.CheckError())])))
+        d.InsertValue("format", appcore.VariantString(self.FsRow().CurrentValue()))
+        return d.End()
+    }
+
+    fn RestoreMigration(self, data appcore.Variant) void {
+        const d = appcore.NewVariantDict(data)
+        const found = d.LookupValue("image", "s")
+        const path = (found.Clone() if !found.IsNull() else appcore.VariantString("")).GetString()
+        if path != "" {
+            const place = sinty.MigrationLocalPath(path)
+            self.OpenImage(platform.FileForUri(place) if strings.Contains(place, "://") else platform.FileForPath(place))
+        }
+        if !self.Image().IsNull() {
+            const found2 = d.LookupValue("paste", "s")
+            self.PasteRow().Entry.SetText((found2.Clone() if !found2.IsNull() else appcore.VariantString("")).GetString())
+            const hash = d.LookupValue("expected", "(issb)")
+            if !hash.IsNull() {
+                var kind = 0
+                var hex Option<String> = .None
+                var source Option<String> = .None
+                var fromPaste = false
+                kind = hash.GetChildValue(0).GetInt32()
+                hex = .Some(hash.GetChildValue(1).GetString())
+                source = .Some(hash.GetChildValue(2).GetString())
+                fromPaste = hash.GetChildValue(3).GetBoolean()
+                self.ApplyExpected(NewExpectedHash(checksumKindOf(kind), cells.OrEmpty(hex), cells.OrEmpty(source)), fromPaste)
+            } else {
+                self.ApplyExpected(NoExpectedHash(), false)
+            }
+            const check = d.LookupValue("check", "(is)")
+            if !check.IsNull() && !self.Expected().IsNull() {
+                var stateValue = 0
+                var error Option<String> = .None
+                stateValue = check.GetChildValue(0).GetInt32()
+                error = .Some(check.GetChildValue(1).GetString())
+                self.SetCheckState(CheckState.Ready if CheckStateOf(stateValue) == CheckState.Checking else CheckStateOf(stateValue))
+                self.SetCheckError(cells.OrEmpty(error))
+                self.UpdateCheckRow()
+            }
+        }
+        const found2 = d.LookupValue("format", "s")
+        self.FsRow().SetCurrentValue((found2.Clone() if !found2.IsNull() else appcore.VariantString("FAT32")).GetString())
+        const found3 = d.LookupValue("page", "s")
+        const page = (found3.Clone() if !found3.IsNull() else appcore.VariantString("welcome")).GetString()
+        if page == "restore" {
+            self.ShowRestore()
+        } else {
+            if page == "welcome" {
+                self.Stack().SetVisibleChildName("welcome")
+            }
+        }
+        const found4 = d.LookupValue("return-page", "s")
+        const back = (found4.Clone() if !found4.IsNull() else appcore.VariantString("welcome")).GetString()
+        self.SetReturnPage("setup" if back == "setup" else "welcome")
+        self.SyncRestore()
+        self.Sync()
+    }
+
+    fn ChosenDrives(self) cells.List<TargetDrive> {
+        const list = cells.Handles<TargetDrive>()
+        for d in self.Drives().Items() {
+            if self.Chosen().Has(d.IdValue()) {
+                list.Add(d.Clone())
+            }
+        }
+        return list
+    }
+
+    fn RebuildDrives(self) void {
+        for r in self.DriveRows().Items() {
+            self.DriveGroup().RemoveRow(r)
+        }
+        self.DriveRows().Clear()
+        self.Checks().Clear()
+        self.SetDrives(self.Client().Targets() if !self.Client().IsNull() else cells.Handles<TargetDrive>())
+        if self.Client().IsNull() || self.Drives().Size() == 0 {
+            if self.Client().IsNull() {
+                self.NoDrives().SetTitle(tr("Looking for Drives") if self.ClientLoading() else tr("Drives Are Not Available"))
+                self.NoDrives().SetDescription("" if self.ClientLoading() else i18n.Fill1(tr("Disk service unreachable. %s"), self.ClientError()))
+            } else {
+                self.NoDrives().SetTitle(tr("No Drive Found"))
+                self.NoDrives().SetDescription(tr("No USB drive or memory card."))
+            }
+            self.DriveStack().SetVisibleChildName("none")
+            self.Chosen().Clear()
+            self.Sync()
+            return
+        }
+        self.DriveStack().SetVisibleChildName("list")
+        const keep = cells.TextSet()
+        values.AddKeys(keep, self.Chosen().Keys())
+        self.Chosen().Clear()
+        var only = NoTargetDrive()
+        var usable = 0
+        for d in self.Drives().Items() {
+            const target = d.Clone()
+            const row = sinty.NewActionRow(d.Title(), FormatSize(d.Size()) + ", " + d.Device())
+            row.SetIconName("drive-removable-media-symbolic")
+            const row2 = row
+            const check = sit.NewCheckButton()
+            check.SetValign(sit.Align.Center)
+            row2.AddSuffix(check)
+            const tooSmall = !self.Image().IsNull() && self.Image().Fits(d.Size()) == Fit.TooLarge
+            if tooSmall {
+                row2.SetSubtitle(i18n.Fill2(tr("%s, %s, too small for this image"), FormatSize(d.Size()), d.Device()))
+                row2.Row.SetSensitive(false)
+            } else {
+                usable += 1
+                only = d.Clone()
+            }
+            discard row2.OnActivated(fn() void capture(check) {
+                check.SetActive(!check.GetActive())
+            })
+            const owner = self.Clone()
+            const target2 = target.Clone()
+            discard check.OnToggled(fn() void capture(check, $owner, $target2) {
+                if check.GetActive() {
+                    discard owner.Chosen().Add(target2.IdValue())
+                } else {
+                    discard owner.Chosen().Remove(target2.IdValue())
+                }
+                owner.Sync()
+            })
+            self.Checks().Set(d.IdValue(), check)
+            self.DriveGroup().AddRow(row2.AsWidget())
+            self.DriveRows().Add(row2.AsWidget())
+            if keep.Has(d.IdValue()) && !tooSmall {
+                check.SetActive(true)
+            }
+        }
+        if self.Chosen().Size() == 0 && usable == 1 && self.Drives().Size() == 1 {
+            match self.Checks().Get(only.IdValue()) {
+                Some(check): { check.SetActive(true) }
+                None: {}
+            }
+        }
+        self.Sync()
+    }
+
+    fn RebuildRestore(self) void {
+        for r in self.RestoreRows().Items() {
+            self.RestoreGroup().RemoveRow(r)
+        }
+        self.RestoreRows().Clear()
+        const list = self.Client().Targets() if !self.Client().IsNull() else cells.Handles<TargetDrive>()
+        if list.Size() == 0 {
+            self.RestoreNone().SetTitle((tr("Looking for Drives") if self.ClientLoading() else tr("Drives Are Not Available")) if self.Client().IsNull() else tr("No Drive Found"))
+            self.RestoreNone().SetDescription(("" if self.ClientLoading() else self.ClientError()) if self.Client().IsNull() else tr("Insert the USB drive or memory card to restore."))
+            self.RestoreStack().SetVisibleChildName("none")
+            self.SetRestoreId(.None)
+            self.SyncRestore()
+            return
+        }
+        self.RestoreStack().SetVisibleChildName("list")
+        const keep = self.RestoreId()
+        self.SetRestoreId(.None)
+        var group Option<sit.CheckButton> = .None
+        for d in list.Items() {
+            const id = d.IdValue()
+            const row = sinty.NewActionRow(d.Title(), FormatSize(d.Size()) + ", " + d.Device())
+            row.SetIconName("drive-removable-media-symbolic")
+            const row2 = row
+            const check = sit.NewCheckButton()
+            check.SetValign(sit.Align.Center)
+            if !group.IsNone() {
+                check.SetGroup(values.Must(group))
+            } else {
+                group = .Some(check)
+            }
+            row2.AddSuffix(check)
+            discard row2.OnActivated(fn() void capture(check) {
+                check.SetActive(true)
+            })
+            const owner = self.Clone()
+            const id2 = strings.Copy(id)
+            discard check.OnToggled(fn() void capture(check, $owner, $id2) {
+                if check.GetActive() {
+                    owner.SetRestoreId(.Some(strings.Copy(id2)))
+                }
+                owner.SyncRestore()
+            })
+            self.RestoreGroup().AddRow(row2.AsWidget())
+            self.RestoreRows().Add(row2.AsWidget())
+            if cells.IsText(keep, id) || list.Size() == 1 {
+                check.SetActive(true)
+            }
+        }
+        self.SyncRestore()
+    }
+
+    fn RestoreKind(self) FileSystemKind {
+        return FileSystemKind.Exfat if self.FsRow().CurrentValue() == "exFAT" else FileSystemKind.Fat32
+    }
+
+    fn RestoreTarget(self) TargetDrive {
+        if self.RestoreId().IsNone() || self.Client().IsNull() return NoTargetDrive()
+        for d in self.Client().Targets().Items() {
+            if cells.IsText(self.RestoreId(), d.IdValue()) return d.Clone()
+        }
+        return NoTargetDrive()
+    }
+
+    fn SyncRestore(self) void {
+        const kind = self.RestoreKind()
+        self.FsRow().Expander.Action.SetSubtitle(tr("For files larger than 4 GB. Works on recent computers, cameras and TVs.") if kind == FileSystemKind.Exfat else tr("Works almost everywhere. Files up to 4 GB."))
+        const labelProblem = kind.CheckLabel(kind.NormalizeLabel(self.LabelRow().Entry.GetText()))
+        var problem Option<String> = .None
+        if kind == FileSystemKind.Exfat && !self.ExfatAvailable() {
+            problem = .Some(tr("exFAT is unavailable on this computer. Choose FAT32."))
+        }
+        self.LabelRow().Action().SetSubtitle(cells.OrEmpty(values.EitherText(cells.CopyOption(labelProblem), .Some(tr("Up to 11 characters, shown in capitals")) if kind == FileSystemKind.Fat32 else .Some(tr("Up to 15 characters")))))
+        if !labelProblem.IsNone() {
+            self.LabelRow().Row.AddCssClass("error")
+        } else {
+            self.LabelRow().Row.RemoveCssClass("error")
+        }
+        if !problem.IsNone() {
+            self.FsRow().Expander.Action.SetSubtitle(cells.OrEmpty(problem))
+        }
+        self.RestoreBubble().SetSensitive(problem.IsNone() && labelProblem.IsNone() && !self.RestoreId().IsNone() && !self.Busy())
+    }
+
+    fn SyncModeRow(self) void {
+        self.ModeRow().Expander.Action.SetSubtitle(tr("All drives are written at the same time") if self.Settings().Parallel() else tr("Drives are written one after the other"))
+        self.ModeRow().AsWidget().SetVisible(self.Chosen().Size() > 1)
+    }
+
+    fn Sync(self) void {
+        const page = self.Stack().GetVisibleChildName()
+        const setup = page == "setup"
+        const restore = page == "restore"
+        self.OpenBubble().SetVisible(!self.Busy() && (setup || page == "result"))
+        self.BackBubble().SetVisible(!self.Busy() && restore)
+        self.CancelBubble().SetVisible(self.Busy() && !self.Restoring())
+        self.WriteBubble().SetVisible(setup && !self.Busy())
+        self.RestoreBubble().SetVisible(restore && !self.Busy())
+        if restore {
+            self.SyncRestore()
+        }
+        const targets = self.ChosenDrives()
+        var fits = targets.Size() > 0
+        for d in targets.Items() {
+            if !self.Image().IsNull() && self.Image().Fits(d.Size()) == Fit.TooLarge {
+                fits = false
+            }
+        }
+        const ready = !self.Image().IsNull() && self.Image().Problem().IsNone() && fits && self.CheckState() != CheckState.Mismatch && self.CheckState() != CheckState.Checking
+        self.WriteBubble().SetSensitive(ready)
+        self.WriteBubble().SetLabel(i18n.Fill1(tr("Write to %d Drives"), format.I32(targets.Size())) if targets.Size() > 1 else tr("Write"))
+        self.SyncActions(setup, ready)
+        self.SyncModeRow()
+        var fit = ""
+        if setup && !self.Image().IsNull() && self.Image().Problem().IsNone() {
+            var unknown = false
+            for d2 in targets.Items() {
+                if self.Image().Fits(d2.Size()) == Fit.Unknown {
+                    unknown = true
+                }
+            }
+            if self.CheckState() == CheckState.Mismatch {
+                fit = tr("Checksum mismatch. Forget the checksum to write anyway.")
+            } else {
+                if unknown {
+                    fit = tr("Size unknown until decompressed. Writing stops if it does not fit.")
+                } else {
+                    if self.Drives().Size() > 0 && self.DriveRows().Size() > 0 && self.Checks().Size() > 0 {
+                        var any = false
+                        for d3 in self.Drives().Items() {
+                            if self.Image().Fits(d3.Size()) != Fit.TooLarge {
+                                any = true
+                            }
+                        }
+                        if !any {
+                            fit = i18n.Fill1(tr("The image is larger than every connected drive. Use a drive of at least %s."), FormatSize(self.Image().DisplaySize()))
+                        }
+                    }
+                }
+            }
+        }
+        self.FitLabel().SetLabel(fit)
+        self.FitLabel().SetVisible(fit != "")
+    }
+
+    fn ConfirmWrite(self) void {
+        if self.Busy() || self.Image().IsNull() || !self.Image().Problem().IsNone() || !self.WriteBubble().GetSensitive() return
+        const targets = self.ChosenDrives()
+        if targets.Size() == 0 return
+        var dlg Option<sinty.ConfirmDialog> = .None
+        if targets.Size() == 1 {
+            const target = targets.At(0)
+            dlg = .Some(sinty.NewApplicationConfirmDialog(self.App().Native(), i18n.Fill1(tr("Erase %s?"), target.Title()), "drive-removable-media", i18n.Fill(tr("Erases %s (%s, %s) and writes %s."), values.TextList([target.Title(), FormatSize(target.Size()), target.Device(), self.Image().Name()])), tr("Erase and Write"), sinty.ConfirmActionStyle.Destructive))
+        } else {
+            var names = cells.Texts()
+            for t in targets.Items() {
+                names.Add(t.Title() + " (" + t.Device() + ")")
+            }
+            dlg = .Some(sinty.NewApplicationConfirmDialog(self.App().Native(), i18n.Fill1(trn("Erase %d Drive?", "Erase %d Drives?", targets.Size()), format.I32(targets.Size())), "drive-multidisk", i18n.Fill1(tr("Erases these drives and writes %s:"), self.Image().Name()) + "\n" + cells.Join("\n", names), tr("Erase and Write"), sinty.ConfirmActionStyle.Destructive))
+        }
+        values.Must(dlg).Dialog.Window.SetTransientFor(self.base().Window)
+        values.Must(dlg).Dialog.Window.SetModal(true)
+        const targets3 = targets.Clone()
+        const owner2 = self.Clone()
+        values.Must(dlg).OnResponse(fn(r sinty.ConfirmResponse) void capture($targets3, $owner2) {
+            if r == sinty.ConfirmResponse.Primary {
+                const owner = owner2.Clone()
+                const targets2 = targets3.Clone()
+                fibers.Start(fn() void capture($owner, $targets2) {
+                    owner.RunAll(targets2)
+                })
+            }
+        })
+        values.Must(dlg).Present()
+    }
+
+    fn ConfirmCancel(self) void {
+        if !self.Busy() || self.Restoring() {
+            if self.CloseAfter() && !self.Busy() {
+                self.base().Destroy()
+            } else {
+                self.SetCloseAfter(false)
+            }
+            return
+        }
+        const dlg = sinty.NewApplicationConfirmDialog(self.App().Native(), tr("Stop Writing?"), "drive-removable-media", tr("Drives in progress stay partly written and unusable until written again or restored."), tr("Stop"), sinty.ConfirmActionStyle.Destructive)
+        dlg.Dialog.Window.SetTransientFor(self.base().Window)
+        dlg.Dialog.Window.SetModal(true)
+        const owner = self.Clone()
+        dlg.OnResponse(fn(r sinty.ConfirmResponse) void capture($owner) {
+            if r == sinty.ConfirmResponse.Primary {
+                if !owner.HashJob().IsNull() {
+                    owner.HashJob().Cancellable().Cancel()
+                }
+                for t in owner.Tasks().Items() {
+                    if !t.Job().IsNull() {
+                        t.Job().Cancel()
+                    }
+                }
+                owner.SetStopped(true)
+            } else {
+                owner.SetCloseAfter(false)
+            }
+        })
+        dlg.Present()
+    }
+
+    fn BeginBusy(self, reason String) void {
+        self.SetBusy(true)
+        self.SetStopped(false)
+        self.showFraction(0.0)
+        self.Ring().SetLabel("")
+        self.PhaseLabel().SetLabel(tr("Preparing"))
+        self.DetailLabel().SetLabel("")
+        self.TargetLabel().SetLabel("")
+        self.TaskGroup().Root.SetVisible(false)
+        self.Stack().SetVisibleChildName("progress")
+        self.SetInhibitCookie(self.App().Native().Inhibit(self.base().Window, sit.ApplicationInhibitFlagsSuspend() | sit.ApplicationInhibitFlagsLogout(), reason))
+        self.UpdateCheckRow()
+        self.Sync()
+    }
+
+    fn EndBusy(self) void {
+        self.SetBusy(false)
+        self.SetRestoring(false)
+        self.SetHashJob(NoHashJob())
+        if self.InhibitCookie() != 0 {
+            self.App().Native().Uninhibit(self.InhibitCookie())
+        }
+        self.SetInhibitCookie(0)
+        self.UpdateCheckRow()
+        self.Sync()
+        self.UpdateLauncher()
+        if self.CloseAfter() {
+            self.base().Destroy()
+        }
+    }
+
+    fn showFraction(self, fraction f64) void {
+        self.Ring().SetFraction(fraction)
+        self.UpdateLauncher()
+    }
+
+    fn UpdateLauncher(self) void {
+        const link = appcore.SessionLink() else { return }
+        const visible = self.Busy() && !self.Restoring()
+        const fraction = numeric.Clamp(self.Ring().Fraction(), 0.0, 1.0) if visible else 0.0
+        if visible && self.LauncherFraction() >= 0.0 && numeric.Abs(fraction - self.LauncherFraction()) < 0.005 return
+        if !visible && self.LauncherFraction() < 0.0 return
+        self.SetLauncherFraction(fraction if visible else -1.0)
+        const props = appcore.NewVariantBuilder("a{sv}")
+        props.AddEntry(appcore.VariantString("progress"), appcore.VariantVariant(appcore.VariantDouble(fraction)))
+        props.AddEntry(appcore.VariantString("progress-visible"), appcore.VariantVariant(appcore.VariantBoolean(visible)))
+        if visible {
+            props.AddEntry(appcore.VariantString("label"), appcore.VariantVariant(appcore.VariantString(self.PhaseLabel().GetLabel())))
+        }
+        link.Emit("/com/canonical/Unity/LauncherEntry", "com.canonical.Unity.LauncherEntry", "Update",
+            appcore.VariantTuple(appcore.VariantsOf([appcore.VariantString("application://dev.sinty.drivewriter.desktop"), props.End()])))
+    }
+
+    fn BuildTaskRows(self) void {
+        for r in self.TaskRows().Items() {
+            self.TaskGroup().RemoveRow(r)
+        }
+        self.TaskRows().Clear()
+        for t in self.Tasks().Items() {
+            const row = sinty.NewActionRow(t.Target().Title(), tr("Waiting"))
+            row.SetIconName("drive-removable-media-symbolic")
+            const row2 = row
+            row2.Row.SetActivatable(false)
+            const r2 = sinty.NewCircularProgress(32)
+            r2.Widget.SetValign(sit.Align.Center)
+            r2.Widget.AddCssClass("drivewriter-task-ring")
+            row2.AddSuffix(r2.Widget)
+            t.SetRow(.Some(row2))
+            t.SetRing(.Some(r2))
+            self.TaskGroup().AddRow(row2.AsWidget())
+            self.TaskRows().Add(row2.AsWidget())
+        }
+        self.TaskGroup().Root.SetVisible(self.Tasks().Size() > 1)
+    }
+
+    fn RunAll(self, targets cells.List<TargetDrive>) void {
+        self.SetReturnPage("setup")
+        self.BeginBusy(trn("Writing a disk image", "Writing a disk image to several drives", targets.Size()))
+        self.TargetLabel().SetLabel(i18n.Fill2(tr("%s to %s"), self.Image().Name(), targets.At(0).Title()) if targets.Size() == 1 else i18n.Fill2(trn("%s to %d drive", "%s to %d drives", targets.Size()), self.Image().Name(), format.I32(targets.Size())))
+        if !self.Expected().IsNull() && self.CheckState() != CheckState.Match {
+            self.PhaseLabel().SetLabel(tr("Checking the Image"))
+            const ok = self.RunCheck(true)
+            if !ok {
+                if self.CheckState() == CheckState.Mismatch {
+                    self.FinishError(tr("The Image Does Not Match Its Checksum"), i18n.Fill1(tr("Nothing written. %s may be damaged or altered. Download it again, or check that the checksum matches this image."), self.Image().Name()))
+                } else {
+                    if self.Stopped() || self.CheckState() == CheckState.Ready {
+                        self.FinishError(tr("Writing Stopped"), tr("Nothing was written."))
+                    } else {
+                        self.FinishError(tr("The Image Could Not Be Checked"), self.CheckError())
+                    }
+                }
+                return
+            }
+        }
+        self.Tasks().Clear()
+        for t in targets.Items() {
+            self.Tasks().Add(NewDriveTask(t))
+        }
+        self.BuildTaskRows()
+        self.showFraction(0.0)
+        self.Ring().SetLabel("")
+        self.PhaseLabel().SetLabel(tr("Writing") if self.Tasks().Size() == 1 else i18n.Fill1(trn("Writing %d Drive", "Writing %d Drives", self.Tasks().Size()), format.I32(self.Tasks().Size())))
+        if self.Settings().Parallel() && self.Tasks().Size() > 1 {
+            const pending = values.NewIntVar(self.Tasks().Size())
+            fibers.Await<bool>(fn(answer fibers.Answer<bool>) void capture(self, pending) {
+                for t2 in self.Tasks().Items() {
+                    const owner = self.Clone()
+                    const chore = t2.Clone()
+                    const left = pending.Clone()
+                    const done = answer.Clone()
+                    fibers.Start(fn() void capture($owner, $chore, $left, $done) {
+                        owner.RunTask(chore)
+                        left.Set(left.Get() - 1)
+                        if left.Get() == 0 { done.Give(true) }
+                    })
+                }
+            })
+        } else {
+            for t2 in self.Tasks().Items() {
+                if self.Stopped() {
+                    t2.SetFinished(true)
+                    t2.SetFailureTitle(tr("Not Written"))
+                    t2.SetFailure(tr("Writing was stopped before this drive."))
+                    self.SetTaskState(t2, t2.Failure())
+                    continue
+                }
+                self.RunTask(t2)
+            }
+        }
+        self.ShowSummary()
+    }
+
+    fn SetTaskState(self, t DriveTask, text String) void {
+        if !t.Row().IsNone() {
+            values.Must(t.Row()).SetSubtitle(text)
+        }
+    }
+
+    fn RefreshOverall(self) void {
+        if self.Tasks().Size() <= 1 return
+        var sum = 0.0
+        for t in self.Tasks().Items() {
+            sum += t.Overall(self.Settings().Verify())
+        }
+        const fraction = sum / f64.From(self.Tasks().Size())
+        self.showFraction(fraction)
+        self.Ring().SetLabel(format.I32(values.IntOfF64(numeric.Floor(fraction * 100.0))) + "%")
+        var done = 0
+        for t2 in self.Tasks().Items() {
+            if t2.Finished() {
+                done += 1
+            }
+        }
+        self.DetailLabel().SetLabel(i18n.Fill2(trn("%d of %d drive finished", "%d of %d drives finished", self.Tasks().Size()), format.I32(done), format.I32(self.Tasks().Size())))
+    }
+
+    fn RunTask(self, t DriveTask) void {
+        const target = t.Target()
+        t.SetJob(NewWriteJob(self.Image()))
+        const owner = self.Clone()
+        const t2 = t.Clone()
+        discard t.Job().OnProgress(fn(phase Phase, fraction f64, bytes u64, rate f64, secondsLeft i64) void capture($owner, $t2) {
+            owner.OnTaskProgress(t2, phase, fraction, bytes, rate, secondsLeft)
+        })
+        self.SetTaskState(t, tr("Preparing"))
+        var failure Option<values.Fault> = .None
+        while true {
+            const done = self.Client().Release(target) else fault {
+                failure = .Some(fault)
+                break
+            }
+            discard done
+            break
+        }
+        match failure {
+            Some(e): {
+                self.FailTask(t, tr("The Drive Is in Use"), tr("A partition is still in use. Close the files and apps using it and try again.") + "\n" + WriterWindowCleanMessage(e))
+                return
+            }
+            None: {}
+        }
+        var fd = 0
+        var failure2 Option<values.Fault> = .None
+        while true {
+            const got = self.Client().OpenFor(target, "OpenForRestore") else fault {
+                failure2 = .Some(fault)
+                break
+            }
+            fd = got
+            break
+        }
+        match failure2 {
+            Some(e): {
+                self.FailWith(t, e)
+                return
+            }
+            None: {}
+        }
+        if t.Job().Cancellable().IsCancelled() {
+            closeDescriptor(fd)
+            self.FailTask(t, tr("Writing Stopped"), i18n.Fill1(tr("Nothing was written to %s."), target.Title()))
+            return
+        }
+        var failure3 Option<values.Fault> = .None
+        while true {
+            const done = t.Job().Write(fd) else fault {
+                failure3 = .Some(fault)
+                break
+            }
+            discard done
+            break
+        }
+        match failure3 {
+            Some(e): {
+                closeDescriptor(fd)
+                self.FailWith(t, e)
+                return
+            }
+            None: {}
+        }
+        closeDescriptor(fd)
+        if self.Settings().Verify() && !t.Job().Cancellable().IsCancelled() {
+            t.SetPhase(Phase.Verifying)
+            t.SetFraction(0.0)
+            if self.Tasks().Size() == 1 {
+                self.PhaseLabel().SetLabel(tr("Checking"))
+                self.showFraction(0.0)
+            }
+            self.SetTaskState(t, tr("Checking"))
+            var failure4 Option<values.Fault> = .None
+            while true {
+                const got = self.Client().OpenFor(target, "OpenForBackup") else fault {
+                    failure4 = .Some(fault)
+                    break
+                }
+                const rfd = got
+                var left Option<values.Fault> = .None
+                while true {
+                    const done = t.Job().Verify(rfd) else fault {
+                        left = .Some(fault)
+                        break
+                    }
+                    discard done
+                    break
+                }
+                closeDescriptor(rfd)
+                match left {
+                    Some(raised): {
+                        failure4 = .Some(raised)
+                        break
+                    }
+                    None: {}
+                }
+                t.SetVerified(true)
+                break
+            }
+            match failure4 {
+                Some(e): {
+                    self.FailWith(t, e)
+                    return
+                }
+                None: {}
+            }
+        }
+        if self.Tasks().Size() == 1 {
+            self.PhaseLabel().SetLabel(tr("Ejecting"))
+            self.DetailLabel().SetLabel("")
+        }
+        self.SetTaskState(t, tr("Ejecting"))
+        t.SetEjected(self.Client().Eject(target))
+        t.SetOk(true)
+        t.SetFinished(true)
+        if !t.Ring().IsNone() {
+            values.Must(t.Ring()).SetFraction(1.0)
+            values.Must(t.Ring()).SetLabel("")
+        }
+        if !t.Row().IsNone() {
+            values.Must(t.Row()).SetIconName("emblem-ok-symbolic")
+        }
+        self.SetTaskState(t, tr("Written and checked") if t.Verified() else tr("Written"))
+        self.RefreshOverall()
+    }
+
+    fn OnTaskProgress(self, t DriveTask, phase Phase, fraction f64, bytes u64, rate f64, secondsLeft i64) void {
+        t.SetPhase(phase)
+        t.SetFraction(fraction)
+        const parts = cells.Texts()
+        if phase == Phase.Writing {
+            parts.Add(i18n.Fill1(tr("%s written"), FormatSize(bytes)))
+        } else {
+            parts.Add(i18n.Fill2(tr("%s of %s checked"), FormatSize(bytes), FormatSize(t.Job().Written() if !t.Job().IsNull() else bytes)))
+        }
+        if rate > 0.0 {
+            parts.Add(FormatRate(rate))
+        }
+        if fraction >= 0.999 && phase == Phase.Writing {
+            parts.Add(tr("finishing"))
+        } else {
+            if secondsLeft >= 0 {
+                parts.Add(FormatTimeLeft(secondsLeft))
+            }
+        }
+        const text = cells.Join(", ", parts.Copy())
+        if !t.Ring().IsNone() {
+            values.Must(t.Ring()).SetFraction(t.Overall(self.Settings().Verify()))
+            values.Must(t.Ring()).SetLabel("")
+        }
+        self.SetTaskState(t, (tr("Writing") if phase == Phase.Writing else tr("Checking")) + ", " + text)
+        if self.Tasks().Size() == 1 {
+            self.showFraction(fraction)
+            self.Ring().SetLabel(format.I32(values.IntOfF64(numeric.Floor(fraction * 100.0))) + "%")
+            self.DetailLabel().SetLabel(text)
+        } else {
+            self.RefreshOverall()
+        }
+    }
+
+    fn FailTask(self, t DriveTask, title String, message String) void {
+        t.SetFinished(true)
+        t.SetOk(false)
+        t.SetFailureTitle(strings.Copy(title))
+        t.SetFailure(strings.Copy(message))
+        if !t.Row().IsNone() {
+            values.Must(t.Row()).SetIconName("dialog-error-symbolic")
+        }
+        self.SetTaskState(t, title)
+        self.RefreshOverall()
+    }
+
+    fn FailWith(self, t DriveTask, e values.Fault) void {
+        const target = t.Target()
+        if t.Removed() || !self.Client().IsNull() && !self.Client().Present(target) {
+            self.FailTask(t, tr("The Drive Was Removed"), i18n.Fill1(tr("%s disconnected during writing. Reconnect it and write again."), target.Title()))
+        } else {
+            if e.Matches("GLib.IOError.CANCELLED") && t.Phase() == Phase.Verifying {
+                self.FailTask(t, tr("Check Stopped"), i18n.Fill1(tr("Image written to %s, not verified."), target.Title()))
+            } else {
+                if e.Matches("GLib.IOError.CANCELLED") {
+                    self.FailTask(t, tr("Writing Stopped"), i18n.Fill1(tr("%s is partly written and unusable until written again or restored."), target.Title()))
+                } else {
+                    if e.Matches("Singularity.Apps.DriveWriter.WriteError.NO_SPACE") {
+                        self.FailTask(t, tr("The Image Does Not Fit"), i18n.Fill2(tr("%s is too small for %s. Use a larger drive."), target.Title(), self.Image().Name()))
+                    } else {
+                        if e.Matches("Singularity.Apps.DriveWriter.WriteError.MISMATCH") || e.Matches("Singularity.Apps.DriveWriter.WriteError.SHORT_READ") {
+                            self.FailTask(t, tr("The Check Failed"), e.Message)
+                        } else {
+                            if WriterWindowNotAuthorized(e) {
+                                self.FailTask(t, tr("Permission Denied"), i18n.Fill1(tr("Writing to %s was not allowed."), target.Title()))
+                            } else {
+                                if e.Matches("GLib.IOError.INVALID_DATA") {
+                                    self.FailTask(t, tr("The Image Is Damaged"), e.Message + "\n" + tr("Download the image again."))
+                                } else {
+                                    self.FailTask(t, tr("Writing Failed"), WriterWindowCleanMessage(e))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn ClearResultRows(self) void {
+        for r in self.ResultRows().Items() {
+            self.ResultGroup().RemoveRow(r)
+        }
+        self.ResultRows().Clear()
+        self.ResultGroup().Root.SetVisible(false)
+    }
+
+    fn ShowSummary(self) void {
+        var good = 0
+        for t in self.Tasks().Items() {
+            if t.Ok() {
+                good += 1
+            }
+        }
+        self.ClearResultRows()
+        if self.Tasks().Size() == 1 {
+            const t2 = self.Tasks().At(0)
+            if !t2.Ok() {
+                self.FinishError(t2.FailureTitle(), t2.Failure())
+                return
+            }
+            self.ResultPage().SetIconName("dev.sinty.drivewriter")
+            self.ResultPage().SetTitle(tr("Done"))
+            var what = i18n.Fill3(tr("%s of %s were written to %s."), FormatSize(t2.Job().Written()), self.Image().Name(), t2.Target().Title())
+            if t2.Verified() {
+                what += " " + tr("Verified: the drive matches the image.")
+            }
+            if self.CheckState() == CheckState.Match {
+                what += " " + tr("The image matched its checksum.")
+            }
+            self.ResultPage().SetDescription(what + "\n" + (tr("You can remove the drive now.") if t2.Ejected() else tr("Eject the drive before you remove it.")))
+        } else {
+            for t2 in self.Tasks().Items() {
+                const sub = (tr("Written and checked") if t2.Verified() else tr("Written")) + (", " + tr("ejected") if t2.Ejected() else "") if t2.Ok() else t2.Failure()
+                const row = sinty.NewActionRow(t2.Target().Title(), sub)
+                row.SetIconName("emblem-ok-symbolic" if t2.Ok() else "dialog-error-symbolic")
+                const row2 = row
+                row2.Row.SetActivatable(false)
+                self.ResultGroup().AddRow(row2.AsWidget())
+                self.ResultRows().Add(row2.AsWidget())
+            }
+            self.ResultGroup().Root.SetVisible(true)
+            if good == self.Tasks().Size() {
+                self.ResultPage().SetIconName("dev.sinty.drivewriter")
+                self.ResultPage().SetTitle(tr("Done"))
+                self.ResultPage().SetDescription(i18n.Fill2(trn("%s was written to %d drive.", "%s was written to %d drives.", self.Tasks().Size()), self.Image().Name(), format.I32(self.Tasks().Size())))
+            } else {
+                self.ResultPage().SetIconName("dialog-error" if good == 0 else "dialog-warning")
+                self.ResultPage().SetTitle(tr("Writing Failed") if good == 0 else tr("Some Drives Failed"))
+                self.ResultPage().SetDescription(i18n.Fill2(tr("%d of %d drives written. Retry the failed ones."), format.I32(good), format.I32(self.Tasks().Size())))
+            }
+        }
+        self.RetryButton().SetVisible(good < self.Tasks().Size())
+        self.AgainButton().SetVisible(good == self.Tasks().Size())
+        self.AgainButton().SetLabel(tr("Write Another Image"))
+        self.Stack().SetVisibleChildName("result")
+        self.EndBusy()
+        self.RebuildDrives()
+    }
+
+    fn FinishError(self, title String, message String) void {
+        self.ClearResultRows()
+        self.ResultPage().SetIconName("dialog-error")
+        self.ResultPage().SetTitle(title)
+        self.ResultPage().SetDescription(message)
+        self.RetryButton().SetVisible(self.ReturnPage() == "restore" || !self.Image().IsNull())
+        self.AgainButton().SetVisible(false)
+        self.Stack().SetVisibleChildName("result")
+        self.EndBusy()
+        self.RebuildDrives()
+        self.RebuildRestore()
+    }
+
+    fn ConfirmRestore(self) void {
+        const target = self.RestoreTarget()
+        if self.Busy() || target.IsNull() || !self.RestoreBubble().GetSensitive() return
+        const kind = self.RestoreKind()
+        const name = kind.NormalizeLabel(self.LabelRow().Entry.GetText())
+        const layout = i18n.Fill2(tr("Creates one %s partition named %s."), kind.Label(), name) if name != "" else i18n.Fill1(tr("Creates one empty %s partition."), kind.Label())
+        const dlg = sinty.NewApplicationConfirmDialog(self.App().Native(), i18n.Fill1(tr("Erase %s?"), target.Title()), "drive-removable-media", i18n.Fill3(tr("Erases %s (%s, %s)."), target.Title(), FormatSize(target.Size()), target.Device()) + " " + layout, tr("Erase and Restore"), sinty.ConfirmActionStyle.Destructive)
+        dlg.Dialog.Window.SetTransientFor(self.base().Window)
+        dlg.Dialog.Window.SetModal(true)
+        const target3 = target.Clone()
+        const name3 = strings.Copy(name)
+        const owner2 = self.Clone()
+        dlg.OnResponse(fn(r sinty.ConfirmResponse) void capture($target3, kind, $name3, $owner2) {
+            if r == sinty.ConfirmResponse.Primary {
+                const owner = owner2.Clone()
+                const target2 = target3.Clone()
+                const name2 = strings.Copy(name3)
+                fibers.Start(fn() void capture($owner, $target2, kind, $name2) {
+                    owner.RunRestore(target2, kind, name2)
+                })
+            }
+        })
+        dlg.Present()
+    }
+
+    fn RunRestore(self, target TargetDrive, kind FileSystemKind, name String) void {
+        self.SetReturnPage("restore")
+        self.SetRestoring(true)
+        self.BeginBusy(tr("Restoring a drive"))
+        self.PhaseLabel().SetLabel(tr("Restoring"))
+        self.TargetLabel().SetLabel(i18n.Fill2(tr("%s, %s"), target.Title(), kind.Label()))
+        self.DetailLabel().SetLabel(tr("Erasing the drive and creating the new partition"))
+        self.showFraction(0.0)
+        const pulse = values.NewRealVar(0.0)
+        const pulse2 = pulse.Clone()
+        const owner = self.Clone()
+        const spinner = sit.AddTimeout(0, 60, fn() bool capture($pulse2, $owner) {
+            pulse2.Set(numeric.Mod(pulse2.Get() + 0.02, 1.0))
+            owner.showFraction(pulse2.Get())
+            return true
+        })
+        var failure = values.NoFault()
+        var failure2 Option<values.Fault> = .None
+        while true {
+            const done = self.Client().Restore(target, kind, name) else fault {
+                failure2 = .Some(fault)
+                break
+            }
+            discard done
+            break
+        }
+        match failure2 {
+            Some(e): {
+                failure = e.Clone()
+            }
+            None: {}
+        }
+        discard sit.RemoveSource(spinner)
+        if !failure.IsNull() {
+            if WriterWindowNotAuthorized(failure) {
+                self.FinishError(tr("Permission Denied"), i18n.Fill1(tr("Restoring %s was not allowed."), target.Title()))
+            } else {
+                if !self.Client().IsNull() && !self.Client().Present(target) {
+                    self.FinishError(tr("The Drive Was Removed"), i18n.Fill1(tr("%s disconnected. Reconnect it and restore again."), target.Title()))
+                } else {
+                    self.FinishError(tr("The Drive Could Not Be Restored"), WriterWindowCleanMessage(failure))
+                }
+            }
+            return
+        }
+        self.ClearResultRows()
+        self.ResultPage().SetIconName("drive-removable-media")
+        self.ResultPage().SetTitle(tr("The Drive Is Ready"))
+        self.ResultPage().SetDescription(i18n.Fill3(tr("%s has one %s partition named %s."), target.Title(), kind.Label(), name) if name != "" else i18n.Fill2(tr("%s has one %s partition."), target.Title(), kind.Label()))
+        self.RetryButton().SetVisible(false)
+        self.AgainButton().SetVisible(true)
+        self.AgainButton().SetLabel(tr("Write Another Image") if !self.Image().IsNull() else tr("Choose Image"))
+        self.Stack().SetVisibleChildName("result")
+        self.EndBusy()
+        self.RebuildRestore()
+    }
+
+    fn ShowError(self, title String, message String) void {
+        const dlg = sinty.NewMessageDialog(self.base().Window, title, "dialog-error", message, "")
+        dlg.Dialog.Window.SetTransientFor(self.base().Window)
+        dlg.Present()
+    }
+
+    fn SyncActions(self, setup bool, ready bool) void {
+        self.Enable("open", !self.Busy())
+        self.Enable("write", setup && !self.Busy() && ready)
+        self.Enable("cancel", self.Busy() && !self.Restoring())
+        self.Enable("refresh", !self.Busy())
+        self.Enable("open-checksum", setup && !self.Busy())
+        self.Enable("check-image", setup && !self.Busy() && !self.Expected().IsNull() && self.CheckState() != CheckState.Checking)
+        self.Enable("select-all", setup && !self.Busy())
+        self.Enable("restore", !self.Busy())
+    }
+
+    fn Enable(self, name String, on bool) void {
+        const a = values.Must(self.base().Window.AsApplicationWindow()).LookupAction(name)
+        if !a.IsNone() {
+            values.Must(a).SetEnabled(on)
+        }
+    }
+
+    fn InstallActions(self) void {
+        const closeAction = sit.NewSimpleAction("close", .None)
+        const owner = self.Clone()
+        const chosen = fn(parameter appcore.Variant) void capture($owner) {
+            owner.base().Window.Close()
+        }
+        discard closeAction.OnActivate(fn(value Option<gvariant.Variant>) void capture($chosen) { chosen(appcore.VariantFrom(value)) })
+        values.Must(self.base().Window.AsApplicationWindow()).AddAction(closeAction)
+        const open = sit.NewSimpleAction("open", .None)
+        const owner2 = self.Clone()
+        const chosen2 = fn(parameter appcore.Variant) void capture($owner2) {
+            owner2.ChooseImage()
+        }
+        discard open.OnActivate(fn(value Option<gvariant.Variant>) void capture($chosen2) { chosen2(appcore.VariantFrom(value)) })
+        values.Must(self.base().Window.AsApplicationWindow()).AddAction(open)
+        const write = sit.NewSimpleAction("write", .None)
+        const owner3 = self.Clone()
+        const chosen3 = fn(parameter appcore.Variant) void capture($owner3) {
+            if owner3.Stack().GetVisibleChildName() == "setup" && owner3.WriteBubble().GetSensitive() {
+                owner3.ConfirmWrite()
+            }
+        }
+        discard write.OnActivate(fn(value Option<gvariant.Variant>) void capture($chosen3) { chosen3(appcore.VariantFrom(value)) })
+        values.Must(self.base().Window.AsApplicationWindow()).AddAction(write)
+        const cancel = sit.NewSimpleAction("cancel", .None)
+        const owner4 = self.Clone()
+        const chosen4 = fn(parameter appcore.Variant) void capture($owner4) {
+            owner4.ConfirmCancel()
+        }
+        discard cancel.OnActivate(fn(value Option<gvariant.Variant>) void capture($chosen4) { chosen4(appcore.VariantFrom(value)) })
+        values.Must(self.base().Window.AsApplicationWindow()).AddAction(cancel)
+        const verify = sit.NewSimpleActionStateful("verify", .None, appcore.VariantBoolean(self.Settings().Verify()).Value())
+        const owner5 = self.Clone()
+        const chosen5 = fn(parameter appcore.Variant) void capture($owner5, verify) {
+            owner5.Settings().SetVerify(!owner5.Settings().Verify())
+            verify.SetState(appcore.VariantBoolean(owner5.Settings().Verify()).Value())
+        }
+        discard verify.OnActivate(fn(value Option<gvariant.Variant>) void capture($chosen5) { chosen5(appcore.VariantFrom(value)) })
+        const owner6 = self.Clone()
+        discard self.Settings().OnNotify("verify", fn() void capture(verify, $owner6) {
+            verify.SetState(appcore.VariantBoolean(owner6.Settings().Verify()).Value())
+        })
+        values.Must(self.base().Window.AsApplicationWindow()).AddAction(verify)
+        const refresh = sit.NewSimpleAction("refresh", .None)
+        const owner7 = self.Clone()
+        const chosen6 = fn(parameter appcore.Variant) void capture($owner7) {
+            if owner7.Busy() return
+            owner7.RebuildDrives()
+            owner7.RebuildRestore()
+        }
+        discard refresh.OnActivate(fn(value Option<gvariant.Variant>) void capture($chosen6) { chosen6(appcore.VariantFrom(value)) })
+        values.Must(self.base().Window.AsApplicationWindow()).AddAction(refresh)
+        const checksum = sit.NewSimpleAction("open-checksum", .None)
+        const owner8 = self.Clone()
+        const chosen7 = fn(parameter appcore.Variant) void capture($owner8) {
+            if owner8.Stack().GetVisibleChildName() == "setup" {
+                owner8.ChooseChecksum()
+            }
+        }
+        discard checksum.OnActivate(fn(value Option<gvariant.Variant>) void capture($chosen7) { chosen7(appcore.VariantFrom(value)) })
+        values.Must(self.base().Window.AsApplicationWindow()).AddAction(checksum)
+        const check = sit.NewSimpleAction("check-image", .None)
+        const owner10 = self.Clone()
+        const chosen8 = fn(parameter appcore.Variant) void capture($owner10) {
+            if owner10.Stack().GetVisibleChildName() == "setup" {
+                const owner9 = owner10.Clone()
+                fibers.Start(fn() void capture($owner9) {
+                    owner9.CheckNow()
+                })
+            }
+        }
+        discard check.OnActivate(fn(value Option<gvariant.Variant>) void capture($chosen8) { chosen8(appcore.VariantFrom(value)) })
+        values.Must(self.base().Window.AsApplicationWindow()).AddAction(check)
+        const restore = sit.NewSimpleAction("restore", .None)
+        const owner11 = self.Clone()
+        const chosen9 = fn(parameter appcore.Variant) void capture($owner11) {
+            owner11.ShowRestore()
+        }
+        discard restore.OnActivate(fn(value Option<gvariant.Variant>) void capture($chosen9) { chosen9(appcore.VariantFrom(value)) })
+        values.Must(self.base().Window.AsApplicationWindow()).AddAction(restore)
+        const selectAll = sit.NewSimpleAction("select-all", .None)
+        const owner12 = self.Clone()
+        const chosen10 = fn(parameter appcore.Variant) void capture($owner12) {
+            if owner12.Busy() || owner12.Stack().GetVisibleChildName() != "setup" return
+            for d in owner12.Drives().Items() {
+                match owner12.Checks().Get(d.IdValue()) {
+                    Some(c): {
+                        if c.GetParent().IsSome() && c.AsWidget().IsSensitive() { c.SetActive(true) }
+                    }
+                    None: {}
+                }
+            }
+        }
+        discard selectAll.OnActivate(fn(value Option<gvariant.Variant>) void capture($chosen10) { chosen10(appcore.VariantFrom(value)) })
+        values.Must(self.base().Window.AsApplicationWindow()).AddAction(selectAll)
+    }
+
+    fn AgentReady(self) bool {
+        return !self.ClientLoading()
+    }
+
+    fn AgentClientError(self) String {
+        return self.ClientError()
+    }
+
+    fn AgentClient(self) UDisksClient {
+        return self.Client()
+    }
+
+    fn AgentBusy(self) bool {
+        return self.Busy()
+    }
+
+    fn AgentImage(self) ImageInfo {
+        return self.Image()
+    }
+
+    fn AgentExpected(self) ExpectedHash {
+        return self.Expected()
+    }
+
+    fn AgentCheckState(self) String {
+        const subject = self.CheckState()
+        match subject {
+            Ready: {
+                return "not checked yet"
+            }
+            Checking: {
+                return "checking"
+            }
+            Match: {
+                return "matches"
+            }
+            Mismatch: {
+                return "does not match"
+            }
+            Failed: {
+                return "could not be checked: " + self.CheckError()
+            }
+            _: {
+                return "no checksum"
+            }
+        }
+    }
+
+    fn AgentVerifyAfter(self) bool {
+        return self.Settings().Verify()
+    }
+
+    fn AgentSetImage(self, file platform.File) Result<bool, values.Fault> {
+        if self.Busy() {
+            return .Err(values.NewFault("GLib.IOError.BUSY", "Drive Writer is busy writing or restoring a drive"))
+        }
+        const info = NewImageInfo(file)
+        const done = info.Inspect() else fault { return .Err(fault) }
+        discard done
+        self.ApplyImage(info)
+        self.base().Present()
+        .Ok(true)
+    }
+
+    fn AgentCheck(self, hash Option<String>) Result<bool, values.Fault> {
+        if self.Busy() {
+            return .Err(values.NewFault("GLib.IOError.BUSY", "Drive Writer is busy writing or restoring a drive"))
+        }
+        if self.Image().IsNull() {
+            return .Err(values.NewFault("GLib.IOError.NOT_FOUND", "choose an image first with drivewriter_image"))
+        }
+        if !hash.IsNone() && cells.Strip(cells.OrEmpty(hash)) != "" {
+            const got = ChecksumListParse(cells.OrEmpty(hash)) else fault { return .Err(fault) }
+            const list = got.Clone()
+            const got2 = list.ExpectedFor(self.Image().Name(), tr("the assistant")) else fault { return .Err(fault) }
+            self.ApplyExpected(got2, true)
+        }
+        if self.Expected().IsNull() {
+            return .Err(values.NewFault("GLib.IOError.NOT_FOUND", "no checksum is known for " + self.Image().Name() + "; give the SHA-256 or SHA-512 value from its download page"))
+        }
+        if self.CheckState() == CheckState.Checking {
+            return .Err(values.NewFault("GLib.IOError.BUSY", "the image is already being checked"))
+        }
+        return .Ok(self.RunCheck(false))
+    }
+
+    fn AgentWrite(self, targets cells.List<TargetDrive>) Result<bool, values.Fault> {
+        if self.Busy() {
+            return .Err(values.NewFault("GLib.IOError.BUSY", "Drive Writer is busy writing or restoring a drive"))
+        }
+        if self.Image().IsNull() {
+            return .Err(values.NewFault("GLib.IOError.NOT_FOUND", "choose an image first with drivewriter_image"))
+        }
+        if !self.Image().Problem().IsNone() {
+            return .Err(values.NewFault("GLib.IOError.INVALID_DATA", cells.OrEmpty(self.Image().Problem())))
+        }
+        if targets.Size() == 0 {
+            return .Err(values.NewFault("GLib.IOError.INVALID_ARGUMENT", "give at least one drive from drivewriter_drives"))
+        }
+        if self.CheckState() == CheckState.Mismatch {
+            return .Err(values.NewFault("GLib.IOError.INVALID_DATA", self.Image().Name() + " does not match its checksum; nothing is written"))
+        }
+        if self.CheckState() == CheckState.Checking {
+            return .Err(values.NewFault("GLib.IOError.BUSY", "the image is still being checked"))
+        }
+        for t in targets.Items() {
+            if self.Image().Fits(t.Size()) == Fit.TooLarge {
+                return .Err(values.NewFault("GLib.IOError.NO_SPACE", t.Title() + " (" + FormatSize(t.Size()) + ") is too small for " + self.Image().Name()))
+            }
+        }
+        self.Stack().SetVisibleChildName("setup")
+        self.RebuildDrives()
+        for c in self.Checks().Values().Items() {
+            c.SetActive(false)
+        }
+        for t2 in targets.Items() {
+            match self.Checks().Get(t2.IdValue()) {
+                Some(c2): { c2.SetActive(true) }
+                None: {}
+            }
+        }
+        self.base().Present()
+        const owner = self.Clone()
+        const targets2 = targets.Clone()
+        fibers.Start(fn() void capture($owner, $targets2) {
+            owner.RunAll(targets2)
+        })
+        .Ok(true)
+    }
+
+    fn AgentStop(self) Result<bool, values.Fault> {
+        if !self.Busy() {
+            return .Err(values.NewFault("GLib.IOError.NOT_FOUND", "nothing is being written"))
+        }
+        if self.Restoring() {
+            return .Err(values.NewFault("GLib.IOError.BUSY", "a drive is being restored and cannot be stopped halfway"))
+        }
+        if !self.HashJob().IsNull() {
+            self.HashJob().Cancellable().Cancel()
+        }
+        for t in self.Tasks().Items() {
+            if !t.Job().IsNull() {
+                t.Job().Cancel()
+            }
+        }
+        self.SetStopped(true)
+        .Ok(true)
+    }
+
+    fn AgentRestore(self, target TargetDrive, kind FileSystemKind, name String) Result<bool, values.Fault> {
+        if self.Busy() {
+            return .Err(values.NewFault("GLib.IOError.BUSY", "Drive Writer is busy writing or restoring a drive"))
+        }
+        if kind == FileSystemKind.Exfat && !self.ExfatAvailable() {
+            return .Err(values.NewFault("GLib.IOError.NOT_SUPPORTED", "exFAT cannot be created on this computer; use fat32"))
+        }
+        const label = kind.NormalizeLabel(name)
+        const problem = kind.CheckLabel(label)
+        if !problem.IsNone() {
+            return .Err(values.NewFault("GLib.IOError.INVALID_ARGUMENT", cells.OrEmpty(problem)))
+        }
+        self.ShowRestore()
+        self.base().Present()
+        self.RunRestore(target, kind, label)
+        .Ok(true)
+    }
+
+    fn AgentProgress(self, b jsondoc.Builder) void {
+        const page = self.Stack().GetVisibleChildName()
+        b.SetMemberName("page")
+        b.AddStringValue(page)
+        b.SetMemberName("busy")
+        b.AddBooleanValue(self.Busy())
+        if self.Busy() {
+            b.SetMemberName("phase")
+            b.AddStringValue(self.PhaseLabel().GetLabel())
+            if self.TargetLabel().GetLabel() != "" {
+                b.SetMemberName("what")
+                b.AddStringValue(self.TargetLabel().GetLabel())
+            }
+            if !self.Restoring() {
+                b.SetMemberName("percent")
+                b.AddIntValue(values.LongOfF64(numeric.Floor(numeric.Clamp(self.Ring().Fraction(), 0.0, 1.0) * 100.0)))
+            }
+            if self.DetailLabel().GetLabel() != "" {
+                b.SetMemberName("detail")
+                b.AddStringValue(self.DetailLabel().GetLabel())
+            }
+        }
+        if page == "result" {
+            b.SetMemberName("result")
+            b.AddStringValue(self.ResultPage().Title())
+            b.SetMemberName("message")
+            const found = self.ResultPage().Description()
+            b.AddStringValue(found)
+        }
+        if self.Tasks().Size() == 0 || page == "restore" || self.ReturnPage() == "restore" return
+        b.SetMemberName("drives")
+        b.BeginArray()
+        for t in self.Tasks().Items() {
+            b.BeginObject()
+            b.SetMemberName("drive")
+            b.AddStringValue(t.Target().Title())
+            b.SetMemberName("device")
+            b.AddStringValue(t.Target().Device())
+            var stateValue Option<String> = .None
+            if !t.Finished() {
+                stateValue = .Some("waiting") if t.Job().IsNull() else .Some("writing" if t.Phase() == Phase.Writing else "checking")
+            } else {
+                stateValue = .Some("done") if t.Ok() else .Some("failed")
+            }
+            b.SetMemberName("state")
+            b.AddStringValue(cells.OrEmpty(stateValue))
+            if !t.Finished() {
+                b.SetMemberName("percent")
+                b.AddIntValue(values.LongOfF64(numeric.Floor(numeric.Clamp(t.Fraction(), 0.0, 1.0) * 100.0)))
+            }
+            if t.Finished() && t.Ok() {
+                b.SetMemberName("checked")
+                b.AddBooleanValue(t.Verified())
+                b.SetMemberName("ejected")
+                b.AddBooleanValue(t.Ejected())
+            }
+            if t.Finished() && !t.Ok() {
+                b.SetMemberName("error")
+                b.AddStringValue(t.FailureTitle() + ": " + t.Failure())
+            }
+            b.EndObject()
+        }
+        b.EndArray()
+    }
+}
+
+fn NoWriterWindow() WriterWindow { WriterWindow { native = .None cell = cells.NullCell<writerWindowData>() } }
+
+fn writerWindowFields() writerWindowData {
+
+    writerWindowData {
+        app = NoDriveWriterApp()
+        settings = NewWriterSettings()
+        client = NoUDisksClient()
+        clientError = ""
+        clientLoading = true
+        image = NoImageInfo()
+        chosen = cells.TextSet()
+        drives = cells.Handles<TargetDrive>()
+        tasks = cells.Handles<DriveTask>()
+        hashJob = NoHashJob()
+        busy = false
+        restoring = false
+        closeAfter = false
+        inhibitCookie = 0
+        returnPage = "welcome"
+        expected = NoExpectedHash()
+        checkState = CheckState.None
+        checkError = ""
+        expectedFromPaste = false
+        stack = .None
+        imageIcon = .None
+        imageName = .None
+        imageDetail = .None
+        imageProblem = .None
+        driveStack = .None
+        driveGroup = .None
+        noDrives = .None
+        driveRows = cells.NewList<sit.WidgetRef>(fn(value sit.WidgetRef) sit.WidgetRef { value }, fn(left sit.WidgetRef, right sit.WidgetRef) bool { false })
+        checks = cells.TextMap<sit.CheckButton>(fn(value sit.CheckButton) sit.CheckButton { value })
+        fitLabel = .None
+        checkRow = .None
+        checkRing = sinty.CircularProgress { Widget = sit.NoWidget() }
+        checkButton = .None
+        checkClear = .None
+        checkStop = .None
+        pasteRow = .None
+        modeRow = .None
+        ring = sinty.CircularProgress { Widget = sit.NoWidget() }
+        phaseLabel = .None
+        targetLabel = .None
+        detailLabel = .None
+        taskGroup = .None
+        taskRows = cells.NewList<sit.WidgetRef>(fn(value sit.WidgetRef) sit.WidgetRef { value }, fn(left sit.WidgetRef, right sit.WidgetRef) bool { false })
+        resultPage = .None
+        resultGroup = .None
+        resultRows = cells.NewList<sit.WidgetRef>(fn(value sit.WidgetRef) sit.WidgetRef { value }, fn(left sit.WidgetRef, right sit.WidgetRef) bool { false })
+        againButton = .None
+        retryButton = .None
+        writeBubble = .None
+        openBubble = .None
+        cancelBubble = .None
+        backBubble = .None
+        restoreBubble = .None
+        restoreStack = .None
+        restoreGroup = .None
+        restoreNone = .None
+        restoreRows = cells.NewList<sit.WidgetRef>(fn(value sit.WidgetRef) sit.WidgetRef { value }, fn(left sit.WidgetRef, right sit.WidgetRef) bool { false })
+        restoreId = .None
+        fsRow = .None
+        labelRow = .None
+        exfatAvailable = true
+        stopped = false
+        launcherFraction = -1.0
+    }
+}
+
+fn freshWriterWindow(app DriveWriterApp) WriterWindow {
+    const base = app.Window(tr("Drive Writer"), 760, 680)
+    WriterWindow { native = .Some(base) cell = cells.NewCell(writerWindowFields()) }
+}
+
+fn NewWriterWindow(app DriveWriterApp) WriterWindow {
+    const made = freshWriterWindow(app)
+    made.SetApp(app.Clone())
+    made.Settings().Load()
+    made.base().Window.SetDefaultSize(760, 680)
+    made.base().SetTitle(tr("Drive Writer"))
+    made.SetStack(sit.NewStack())
+    made.Stack().SetTransitionType(sit.StackTransitionType.Crossfade)
+    discard made.Stack().AddNamed(made.BuildWelcome(), "welcome")
+    discard made.Stack().AddNamed(made.BuildSetup(), "setup")
+    discard made.Stack().AddNamed(made.BuildRestore(), "restore")
+    discard made.Stack().AddNamed(made.BuildProgress(), "progress")
+    discard made.Stack().AddNamed(made.BuildResult(), "result")
+    made.base().SetContent(made.Stack())
+    const owner = made.Clone()
+    made.SetBackBubble(made.base().AddBubbleIcon("go-previous-symbolic", tr("Back"), fn() void capture($owner) {
+        owner.LeaveRestore()
+    }))
+    const owner2 = made.Clone()
+    made.SetOpenBubble(made.base().AddBubbleIcon("document-open-symbolic", tr("Choose Image (Ctrl+O)"), fn() void capture($owner2) {
+        owner2.ChooseImage()
+    }))
+    const emitter = app.Host().Emitter()
+    made.SetCancelBubble(made.base().AddBubbleText(tr("Cancel"), emitter, 0))
+    const cancelling = made.Clone()
+    discard made.CancelBubble().OnClicked(fn() void capture($cancelling) { cancelling.ConfirmCancel() })
+    made.SetWriteBubble(made.base().AddBubbleSuggested(tr("Write"), emitter, 0))
+    const writing = made.Clone()
+    discard made.WriteBubble().OnClicked(fn() void capture($writing) { writing.ConfirmWrite() })
+    made.SetRestoreBubble(made.base().AddBubbleSuggested(tr("Restore"), emitter, 0))
+    const restoring = made.Clone()
+    discard made.RestoreBubble().OnClicked(fn() void capture($restoring) { restoring.ConfirmRestore() })
+    const drop = sit.NewDropTarget("GdkFileList", sit.DragActionCopy())
+    const owner3 = made.Clone()
+    discard drop.OnDrop(fn(valueValue sit.ContentValue, x f64, y f64) bool capture($owner3) {
+        if owner3.Busy() return false
+        const list = valueValue
+        for file in appcore.FilesOf(list).Items() {
+            if !owner3.Image().IsNull() && WriterWindowIsChecksumName(cells.Or(file.GetBasename(), "")) {
+                owner3.LoadChecksumFile(file)
+            } else {
+                owner3.OpenImage(file)
+            }
+            return true
+        }
+        return false
+    })
+    made.base().Window.AddController(drop)
+    made.InstallActions()
+    registerWriterWindow(made)
+    const owner5 = made.Clone()
+    discard made.base().Window.OnCloseRequest(fn() bool capture($owner5) {
+        if !owner5.Busy() return false
+        owner5.SetCloseAfter(true)
+        owner5.ConfirmCancel()
+        return true
+    })
+    made.Sync()
+    const owner6 = made.Clone()
+    fibers.Start(fn() void capture($owner6) {
+        owner6.ConnectUdisks()
+    })
+    made
+}
+
+fn WriterWindowDescribeImage(info ImageInfo) String {
+    const kind = info.Kind().Describe()
+    if !info.Kind().IsCompressed() return i18n.Fill2(tr("%s, %s"), kind, FormatSize(info.FileSize()))
+    if info.ImageSize() >= 0 return i18n.Fill3(tr("%s, %s, %s when written"), kind, FormatSize(info.FileSize()), FormatSize(values.UlongOfI64(info.ImageSize())))
+    return i18n.Fill2(tr("%s, %s"), kind, FormatSize(info.FileSize()))
+}
+
+fn WriterWindowIsChecksumName(name String) bool {
+    const n = values.Down(name)
+    return strings.EndsWith(n, ".sha256") || strings.EndsWith(n, ".sha256sum") || strings.EndsWith(n, ".sha512") || strings.Contains(n, "sha256sums") || strings.Contains(n, "sha512sums") || strings.EndsWith(n, "checksum") || strings.EndsWith(n, "checksums")
+}
+
+fn WriterWindowShortHash(hex String) String {
+    return cells.Substring(hex, 0, 12) + "…" + cells.Substring(hex, cells.Length(hex) - 8, -1) if cells.Length(hex) > 20 else strings.Copy(hex)
+}
+
+fn WriterWindowCleanMessage(e values.Fault) String {
+    if !e.Matches("GLib.DBusError") return strings.Copy(e.Message)
+    const remote = sinty.RemoteErrorName(e.Message) else { return strings.Copy(e.Message) }
+    const head = "GDBus.Error:" + remote + ": "
+    if !strings.StartsWith(e.Message, head) return strings.Copy(e.Message)
+    cells.Substring(e.Message, cells.Length(head), -1)
+}
+
+fn WriterWindowNotAuthorized(e values.Fault) bool {
+    if e.Matches("GLib.DBusError.ACCESS_DENIED") || e.Matches("GLib.DBusError.AUTH_FAILED") return true
+    const remote = sinty.RemoteErrorName(e.Message)
+    return !remote.IsNone() && (strings.EndsWith(cells.OrEmpty(remote), "NotAuthorized") || strings.EndsWith(cells.OrEmpty(remote), "NotAuthorizedCanObtain") || strings.EndsWith(cells.OrEmpty(remote), "NotAuthorizedDismissed"))
+}
+
+/// Translates a text with a count.
+fn trn(one String, many String, count i32) String { i18n.TrNIn("singularity-drivewriter", one, many, count) }
+
+/// The number of a kind of checksum in GLib.
+fn checksumKindNumber(kind platform.ChecksumType) i32 {
+    match kind {
+        Md5: 0
+        Sha1: 1
+        Sha256: 2
+        Sha512: 3
+        Sha384: 4
+    }
+}
+
+fn checksumKindOf(number i32) platform.ChecksumType {
+    if number == 0 return platform.ChecksumType.Md5
+    if number == 1 return platform.ChecksumType.Sha1
+    if number == 3 return platform.ChecksumType.Sha512
+    if number == 4 return platform.ChecksumType.Sha384
+    platform.ChecksumType.Sha256
+}

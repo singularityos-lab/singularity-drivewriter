@@ -1,0 +1,28 @@
+package main
+
+import sinty.i18n
+import sinty.values
+import sit.gio
+import std.format
+
+/// Translates a text of this program.
+fn tr(value String) String { i18n.TrIn("singularity-drivewriter", value) }
+
+fn FormatSize(bytes u64) String {
+    return gio.FormatSize(bytes)
+}
+
+fn FormatRate(bytesPerSecond f64) String {
+    return i18n.Fill1(tr("%s/s"), gio.FormatSize(values.UlongOfF64(bytesPerSecond)))
+}
+
+fn FormatTimeLeft(seconds i64) String {
+    if seconds < 0 return ""
+    if seconds < 60 return tr("less than a minute left")
+    const minutes = (seconds + 59) / 60
+    if minutes < 60 return i18n.Fill1(i18n.TrNIn("singularity-drivewriter", "%d minute left", "%d minutes left", values.IntOfU64(values.UlongOfI64(minutes))), format.I32(values.IntOfI64(minutes)))
+    const hours = minutes / 60
+    const rest = minutes % 60
+    if rest == 0 return i18n.Fill1(i18n.TrNIn("singularity-drivewriter", "%d hour left", "%d hours left", values.IntOfU64(values.UlongOfI64(hours))), format.I32(values.IntOfI64(hours)))
+    return i18n.Fill2(tr("%d h %d min left"), format.I32(values.IntOfI64(hours)), format.I32(values.IntOfI64(rest)))
+}
