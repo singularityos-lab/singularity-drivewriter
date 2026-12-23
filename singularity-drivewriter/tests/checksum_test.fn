@@ -26,7 +26,10 @@ fn wipe(folder String, names cells.List<String>) void {
     discard values.RemoveFile(folder)
 }
 
-fn parsed(content String) ChecksumList { ChecksumListParse(content) else fault { panic(fault.Message) } }
+fn parsed(content String) ChecksumList {
+    const found = ChecksumListParse(content) else fault { panic(fault.Message) }
+    found
+}
 
 fn cleaned(content String, expected String) bool {
     match ChecksumListCleanHash(content) {

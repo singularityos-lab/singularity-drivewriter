@@ -35,7 +35,10 @@ fn save(path String, data values.Octets) void {
     discard saved
 }
 
-fn load(path String) values.Octets { values.ReadFile(path) else fault { panic(fault.Message) } }
+fn load(path String) values.Octets {
+    const found = values.ReadFile(path) else fault { panic(fault.Message) }
+    found
+}
 
 fn openWith(path String, flags i32) i32 {
     const at = texts.NewCText(path)
@@ -53,7 +56,10 @@ fn inspected(path String) ImageInfo {
     info
 }
 
-fn sourceOf(info ImageInfo) ImageSource { NewImageSource(info) else fault { panic(fault.Message) } }
+fn sourceOf(info ImageInfo) ImageSource {
+    const found = NewImageSource(info) else fault { panic(fault.Message) }
+    found
+}
 
 /// Copies bytes to a descriptor through a file, as a stream over memory would.
 fn copyBytes(data values.Octets, fd i32, cancel streams.Cancellable, tick fn(u64) void) copyAnswer {
