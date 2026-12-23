@@ -1,7 +1,7 @@
-src/app.vala
-src/window.vala
-src/image.vala
-src/writer.vala
-src/udisks.vala
-src/format.vala
-src/checksum.vala
+singularity-drivewriter/src/app.fn
+singularity-drivewriter/src/window.fn
+singularity-drivewriter/src/image.fn
+singularity-drivewriter/src/writer.fn
+singularity-drivewriter/src/udisks.fn
+singularity-drivewriter/src/format.fn
+singularity-drivewriter/src/checksum.fn

@@ -2,3 +2,8 @@ option('xz', type: 'feature', value: 'auto', description: 'Write xz compressed i
 option('zstd', type: 'feature', value: 'auto', description: 'Write Zstandard compressed images through libzstd')
 option('iride', type: 'feature', value: 'disabled',
   description: 'Compile the Iride icon next to its SVG')
+
+option('foundation_binary', type: 'string', value: '',
+  description: 'Install this Foundation build of Drive Writer')
+option('legacy_vala', type: 'boolean', value: false,
+  description: 'Build the legacy Vala implementation for comparison')
