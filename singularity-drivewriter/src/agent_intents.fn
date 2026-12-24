@@ -1,6 +1,7 @@
 package main
 
 import sinty
+import sinty.appcore
 import sinty.cells
 import sinty.fibers
 import sinty.jsondoc
@@ -320,7 +321,7 @@ fn addIntent(
         const outcome = answer(owner, intentArguments(call))
         match outcome {
             Ok(root): { sinty.ReplyIntent(call, jsondoc.ToString(root, false)) }
-            Err(problem): { sinty.FailIntentWithCode(call, faultCode(problem), problem.Message) }
+            Err(problem): { appcore.FailIntentWithFault(call, problem) }
         }
         owner.Release()
     })
@@ -334,19 +335,4 @@ fn addIntent(
 fn intentArguments(call sinty.AgentCall) jsondoc.Object {
     const root = jsondoc.FromText(call.Arguments) else { return jsondoc.NewObject() }
     root.GetObject()
-}
-
-/// The number a problem has in GIO.
-fn faultCode(problem values.Fault) i32 {
-    if problem.Matches("GLib.IOError.NOT_FOUND") { return 1 }
-    if problem.Matches("GLib.IOError.EXISTS") { return 2 }
-    if problem.Matches("GLib.IOError.INVALID_ARGUMENT") { return 13 }
-    if problem.Matches("GLib.IOError.PERMISSION_DENIED") { return 14 }
-    if problem.Matches("GLib.IOError.NOT_SUPPORTED") { return 15 }
-    if problem.Matches("GLib.IOError.NOT_MOUNTED") { return 16 }
-    if problem.Matches("GLib.IOError.BUSY") { return 26 }
-    if problem.Matches("GLib.IOError.INVALID_DATA") { return 35 }
-    if problem.Matches("GLib.IOError.NOT_CONNECTED") { return 45 }
-    if problem.Matches("GLib.DBusError") { return 36 }
-    0
 }
