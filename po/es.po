@@ -1,0 +1,662 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: singularity-drivewriter\n"
+"Language: es\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=2; plural=(n != 1);\n"
+
+#, c-format
+msgid "%d h %d min left"
+msgstr "quedan %d h %d min"
+
+#, c-format
+msgid "%d hour left"
+msgid_plural "%d hours left"
+msgstr[0] "queda %d hora"
+msgstr[1] "quedan %d horas"
+
+#, c-format
+msgid "%d minute left"
+msgid_plural "%d minutes left"
+msgstr[0] "queda %d minuto"
+msgstr[1] "quedan %d minutos"
+
+#, c-format
+msgid "%d of %d drive finished"
+msgid_plural "%d of %d drives finished"
+msgstr[0] "%d de %d unidad terminada"
+msgstr[1] "%d de %d unidades terminadas"
+
+#, c-format
+msgid "%d of %d drives written. Retry the failed ones."
+msgstr "%d de %d unidades escritas. Vuelve a intentar las que fallaron."
+
+#, c-format
+msgid "%s disconnected during writing. Reconnect it and write again."
+msgstr "%s se desconectó durante la escritura. Vuelve a conectarla y escribe otra vez."
+
+#, c-format
+msgid "%s disconnected. Reconnect it and restore again."
+msgstr "%s se desconectó. Vuelve a conectarla y restaura otra vez."
+
+#, c-format
+msgid "%s does not list %s."
+msgstr "%s no incluye %s."
+
+#, c-format
+msgid "%s from %s"
+msgstr "%s de %s"
+
+#, c-format
+msgid "%s has one %s partition named %s."
+msgstr "%s tiene una partición %s con el nombre %s."
+
+#, c-format
+msgid "%s has one %s partition."
+msgstr "%s tiene una partición %s."
+
+#, c-format
+msgid "%s is partly written and unusable until written again or restored."
+msgstr "%s está escrita a medias e inutilizable hasta que se escriba otra vez o se restaure."
+
+#, c-format
+msgid "%s is too small for %s. Use a larger drive."
+msgstr "%s es demasiado pequeña para %s. Usa una unidad más grande."
+
+#, c-format
+msgid "%s of %s checked"
+msgstr "%s de %s comprobados"
+
+#, c-format
+msgid "%s of %s were written to %s."
+msgstr "Se escribieron %s de %s en %s."
+
+#, c-format
+msgid "%s to %d drive"
+msgid_plural "%s to %d drives"
+msgstr[0] "%s en %d unidad"
+msgstr[1] "%s en %d unidades"
+
+#, c-format
+msgid "%s to %s"
+msgstr "%s a %s"
+
+#, c-format
+msgid "%s was written to %d drive."
+msgid_plural "%s was written to %d drives."
+msgstr[0] "%s se escribió en %d unidad."
+msgstr[1] "%s se escribió en %d unidades."
+
+#, c-format
+msgid "%s written"
+msgstr "%s escritos"
+
+#, c-format
+msgid "%s, %s"
+msgstr "%s, %s"
+
+#, c-format
+msgid "%s, %s, %s when written"
+msgstr "%s, %s, %s al escribirse"
+
+#, c-format
+msgid "%s, %s, too small for this image"
+msgstr "%s, %s, demasiado pequeña para esta imagen"
+
+#, c-format
+msgid "%s, compared before writing"
+msgstr "%s, comparado antes de escribir"
+
+#, c-format
+msgid "%s/s"
+msgstr "%s/s"
+
+msgid "A SHA256SUMS, CHECKSUM or .sha256 file"
+msgstr "Un archivo SHA256SUMS, CHECKSUM o .sha256"
+
+msgid "A partition is still in use. Close the files and apps using it and try again."
+msgstr "Una partición sigue en uso. Cierra los archivos y aplicaciones que la usan y vuelve a intentarlo."
+
+msgid "All Files"
+msgstr "Todos los archivos"
+
+msgid "All drives are written at the same time"
+msgstr "Todas las unidades se escriben a la vez"
+
+msgid "An .iso, .img or compressed image, or drop it here"
+msgstr "Una imagen .iso, .img o comprimida, o suéltala aquí"
+
+msgid "At Once"
+msgstr "Todas a la vez"
+
+msgid "Back"
+msgstr "Atrás"
+
+msgid "Cancel"
+msgstr "Cancelar"
+
+msgid "Check Now"
+msgstr "Comprobar ahora"
+
+msgid "Check Stopped"
+msgstr "Comprobación detenida"
+
+msgid "Check the Drive After Writing"
+msgstr "Comprobar la unidad después de escribir"
+
+msgid "Check the Image Now"
+msgstr "Comprobar la imagen ahora"
+
+msgid "Checking"
+msgstr "Comprobando"
+
+msgid "Checking the Image"
+msgstr "Comprobando la imagen"
+
+msgid "Checksum"
+msgstr "Checksum"
+
+msgid "Checksum Files"
+msgstr "Archivos de checksum"
+
+msgid "Checksum mismatch. Forget the checksum to write anyway."
+msgstr "El checksum no coincide. Olvida el checksum para escribir de todos modos."
+
+msgid "Checksum read"
+msgstr "Checksum leído"
+
+msgid "Choose Checksum File"
+msgstr "Elegir archivo de checksum"
+
+msgid "Choose Checksum File…"
+msgstr "Elegir archivo de checksum…"
+
+msgid "Choose Disk Image"
+msgstr "Elegir imagen de disco"
+
+msgid "Choose Image"
+msgstr "Elegir imagen"
+
+msgid "Choose Image (Ctrl+O)"
+msgstr "Elegir imagen (Ctrl+O)"
+
+msgid "Choose Image…"
+msgstr "Elegir imagen…"
+
+msgid "Choose a Checksum File…"
+msgstr "Elegir un archivo de checksum…"
+
+msgid "Close Window"
+msgstr "Cerrar ventana"
+
+msgid "Compare the image with the checksum published next to it before writing."
+msgstr "Compara la imagen con el checksum publicado junto a ella antes de escribirla."
+
+#, c-format
+msgid "Creates one %s partition named %s."
+msgstr "Crea una partición %s con el nombre %s."
+
+#, c-format
+msgid "Creates one empty %s partition."
+msgstr "Crea una partición %s vacía."
+
+msgid "Disk Images"
+msgstr "Imágenes de disco"
+
+msgid "Disk image"
+msgstr "Imagen de disco"
+
+msgid "Disk image, Zstandard compressed"
+msgstr "Imagen de disco, comprimida con Zstandard"
+
+msgid "Disk image, gzip compressed"
+msgstr "Imagen de disco, comprimida con gzip"
+
+msgid "Disk image, xz compressed"
+msgstr "Imagen de disco, comprimida con xz"
+
+#, c-format
+msgid "Disk service unreachable. %s"
+msgstr "Servicio de discos inaccesible. %s"
+
+msgid "Done"
+msgstr "Listo"
+
+msgid "Download the image again."
+msgstr "Descarga la imagen otra vez."
+
+msgid "Drive"
+msgstr "Unidad"
+
+msgid "Drive Writer"
+msgstr "Grabador de unidades"
+
+msgid "Drive Writer is checking the image. Move it when the check is done."
+msgstr "Grabador de unidades está comprobando la imagen. Muévelo cuando termine la comprobación."
+
+msgid "Drive Writer is writing to a drive. Move it when the drive is ready."
+msgstr "Grabador de unidades está escribiendo en una unidad. Muévelo cuando la unidad esté lista."
+
+msgid "Drive data differs from the image. The drive may be faulty."
+msgstr "Los datos de la unidad difieren de la imagen. La unidad puede estar defectuosa."
+
+msgid "Drives"
+msgstr "Unidades"
+
+msgid "Drives Are Not Available"
+msgstr "Las unidades no están disponibles"
+
+msgid "Drives are written one after the other"
+msgstr "Las unidades se escriben una tras otra"
+
+msgid "Drives in progress stay partly written and unusable until written again or restored."
+msgstr "Las unidades en curso quedan escritas a medias e inutilizables hasta que se escriban otra vez o se restauren."
+
+msgid "Edit"
+msgstr "Editar"
+
+msgid "Eject the drive before you remove it."
+msgstr "Expulsa la unidad antes de retirarla."
+
+msgid "Ejecting"
+msgstr "Expulsando"
+
+#, c-format
+msgid "Erase %d Drive?"
+msgid_plural "Erase %d Drives?"
+msgstr[0] "¿Borrar %d unidad?"
+msgstr[1] "¿Borrar %d unidades?"
+
+#, c-format
+msgid "Erase %s?"
+msgstr "¿Borrar %s?"
+
+msgid "Erase a drive that holds an image"
+msgstr "Borra una unidad que contiene una imagen"
+
+msgid "Erase a drive that holds an image and make it usable for files again"
+msgstr "Borra una unidad que contiene una imagen y la deja lista otra vez para archivos"
+
+msgid "Erase and Restore"
+msgstr "Borrar y restaurar"
+
+msgid "Erase and Write"
+msgstr "Borrar y escribir"
+
+#, c-format
+msgid "Erases %s (%s, %s) and writes %s."
+msgstr "Borra %s (%s, %s) y escribe %s."
+
+#, c-format
+msgid "Erases %s (%s, %s)."
+msgstr "Borra %s (%s, %s)."
+
+msgid "Erases a drive written with an image and creates one empty partition."
+msgstr "Borra una unidad escrita con una imagen y crea una partición vacía."
+
+msgid "Erases every selected drive."
+msgstr "Borra todas las unidades seleccionadas."
+
+msgid "Erases the selected drive."
+msgstr "Borra la unidad seleccionada."
+
+#, c-format
+msgid "Erases these drives and writes %s:"
+msgstr "Borra estas unidades y escribe %s:"
+
+msgid "Erasing the drive and creating the new partition"
+msgstr "Borrando la unidad y creando la partición nueva"
+
+msgid "Extract the archive and choose the image inside it."
+msgstr "Extrae el archivo y elige la imagen que contiene."
+
+msgid "FAT32 names can use only letters A to Z, digits, spaces and a few symbols."
+msgstr "Los nombres FAT32 solo pueden usar letras de la A a la Z, cifras, espacios y algunos símbolos."
+
+msgid "File"
+msgstr "Archivo"
+
+msgid "For files larger than 4 GB. Works on recent computers, cameras and TVs."
+msgstr "Para archivos de más de 4 GB. Funciona en equipos, cámaras y televisores recientes."
+
+msgid "Forget This Checksum"
+msgstr "Olvidar este checksum"
+
+msgid "Format"
+msgstr "Formato"
+
+msgid "ISO image"
+msgstr "Imagen ISO"
+
+#, c-format
+msgid "Image written to %s, not verified."
+msgstr "Imagen escrita en %s, sin verificar."
+
+msgid "Insert the USB drive or memory card to restore."
+msgstr "Inserta la unidad USB o tarjeta de memoria que restaurar."
+
+msgid "Keep the drives connected until this is done."
+msgstr "Mantén conectadas las unidades hasta que termine."
+
+msgid "Looking for Drives"
+msgstr "Buscando unidades"
+
+msgid "Name"
+msgstr "Nombre"
+
+msgid "New Format"
+msgstr "Formato nuevo"
+
+msgid "No Checksum"
+msgstr "Sin checksum"
+
+msgid "No Drive Found"
+msgstr "No se encontró ninguna unidad"
+
+msgid "No SHA-256 checksums were found."
+msgstr "No se encontraron checksums SHA-256."
+
+msgid "No USB drive or memory card."
+msgstr "No hay unidad USB ni tarjeta de memoria."
+
+msgid "Not Written"
+msgstr "Sin escribir"
+
+#, c-format
+msgid "Nothing was written to %s."
+msgstr "No se escribió nada en %s."
+
+msgid "Nothing was written."
+msgstr "No se escribió nada."
+
+#, c-format
+msgid "Nothing written. %s may be damaged or altered. Download it again, or check that the checksum matches this image."
+msgstr "No se escribió nada. %s puede estar dañada o alterada. Descárgala otra vez, o comprueba que el checksum corresponda a esta imagen."
+
+msgid "One by One"
+msgstr "Una por una"
+
+msgid "Only local files can be written"
+msgstr "Solo se pueden escribir archivos locales"
+
+msgid "Paste a Checksum"
+msgstr "Pegar un checksum"
+
+msgid "Paste the checksum from the download page, or choose its checksum file."
+msgstr "Pega el checksum de la página de descarga, o elige su archivo."
+
+msgid "Permission Denied"
+msgstr "Permiso denegado"
+
+msgid "Preparing"
+msgstr "Preparando"
+
+msgid "Quit"
+msgstr "Salir"
+
+#, c-format
+msgid "Reading the drive failed: %s"
+msgstr "Falló la lectura de la unidad: %s"
+
+msgid "Reads everything back and compares it with the image"
+msgstr "Vuelve a leer todo y lo compara con la imagen"
+
+msgid "Refresh Drives"
+msgstr "Actualizar unidades"
+
+msgid "Removable Drive"
+msgstr "Unidad extraíble"
+
+msgid "Restore"
+msgstr "Restaurar"
+
+msgid "Restore a Drive"
+msgstr "Restaurar una unidad"
+
+msgid "Restore a Drive…"
+msgstr "Restaurar una unidad…"
+
+msgid "Restoring"
+msgstr "Restaurando"
+
+#, c-format
+msgid "Restoring %s was not allowed."
+msgstr "No se permitió restaurar %s."
+
+msgid "Restoring a drive"
+msgstr "Restaurando una unidad"
+
+msgid "Select All Drives"
+msgstr "Seleccionar todas las unidades"
+
+msgid "Settings"
+msgstr "Ajustes"
+
+msgid "Several Drives"
+msgstr "Varias unidades"
+
+msgid "Size unknown until decompressed. Writing stops if it does not fit."
+msgstr "Tamaño desconocido hasta descomprimir. La escritura se detiene si no cabe."
+
+msgid "Some Drives Failed"
+msgstr "Algunas unidades fallaron"
+
+msgid "Stop"
+msgstr "Detener"
+
+msgid "Stop Checking"
+msgstr "Detener comprobación"
+
+msgid "Stop Writing"
+msgstr "Detener escritura"
+
+msgid "Stop Writing?"
+msgstr "¿Detener la escritura?"
+
+msgid "The Check Failed"
+msgstr "Falló la comprobación"
+
+msgid "The Checksum Cannot Be Used"
+msgstr "No se puede usar el checksum"
+
+msgid "The Drive Could Not Be Restored"
+msgstr "No se pudo restaurar la unidad"
+
+msgid "The Drive Is Ready"
+msgstr "La unidad está lista"
+
+msgid "The Drive Is in Use"
+msgstr "La unidad está en uso"
+
+msgid "The Drive Was Removed"
+msgstr "Se retiró la unidad"
+
+msgid "The Image Cannot Be Opened"
+msgstr "No se puede abrir la imagen"
+
+msgid "The Image Could Not Be Checked"
+msgstr "No se pudo comprobar la imagen"
+
+msgid "The Image Does Not Fit"
+msgstr "La imagen no cabe"
+
+msgid "The Image Does Not Match Its Checksum"
+msgstr "La imagen no coincide con su checksum"
+
+msgid "The Image Is Damaged"
+msgstr "La imagen está dañada"
+
+msgid "The Image Matches Its Checksum"
+msgstr "La imagen coincide con su checksum"
+
+msgid "The SHA-256 value from the download page, or the lines of a SHA256SUMS file"
+msgstr "El valor SHA-256 de la página de descarga, o las líneas de un archivo SHA256SUMS"
+
+msgid "The checksum file is too large."
+msgstr "El archivo de checksum es demasiado grande."
+
+msgid "The drive holds less data than was written to it."
+msgstr "La unidad contiene menos datos de los que se escribieron."
+
+msgid "The drive is no longer connected."
+msgstr "La unidad ya no está conectada."
+
+msgid "The drive timed out."
+msgstr "La unidad no respondió a tiempo."
+
+msgid "The file is empty."
+msgstr "El archivo está vacío."
+
+msgid "The file is not a text file."
+msgstr "El archivo no es un archivo de texto."
+
+#, c-format
+msgid "The image could not be decompressed: %s"
+msgstr "No se pudo descomprimir la imagen: %s"
+
+#, c-format
+msgid "The image is larger than every connected drive. Use a drive of at least %s."
+msgstr "La imagen es más grande que todas las unidades conectadas. Usa una unidad de al menos %s."
+
+msgid "The image is larger than the drive."
+msgstr "La imagen es más grande que la unidad."
+
+msgid "The image matched its checksum."
+msgstr "La imagen coincidía con su checksum."
+
+msgid "The image may be damaged or altered. Download it again, or check that the checksum matches this image."
+msgstr "La imagen puede estar dañada o alterada. Descárgala otra vez, o comprueba que el checksum corresponda a esta imagen."
+
+msgid "The name has characters that are not allowed."
+msgstr "El nombre tiene caracteres no permitidos."
+
+#, c-format
+msgid "The pasted lines do not list %s."
+msgstr "Las líneas pegadas no incluyen %s."
+
+msgid "This compression is not supported on this computer"
+msgstr "Esta compresión no es compatible con este equipo"
+
+msgid "This is a folder, not an image file"
+msgstr "Esto es una carpeta, no un archivo de imagen"
+
+msgid "This is not a SHA-256 checksum. It has 64 letters and digits."
+msgstr "Esto no es un checksum SHA-256. Tiene 64 letras y cifras."
+
+msgid "Try Again"
+msgstr "Reintentar"
+
+msgid "Unknown file"
+msgstr "Archivo desconocido"
+
+msgid "Unsupported compression. Decompress the image first."
+msgstr "Compresión no compatible. Descomprime primero la imagen."
+
+msgid "Up to 11 characters, shown in capitals"
+msgstr "Hasta 11 caracteres, en mayúsculas"
+
+msgid "Up to 15 characters"
+msgstr "Hasta 15 caracteres"
+
+#, c-format
+msgid "Use at most %d character."
+msgid_plural "Use at most %d characters."
+msgstr[0] "Usa como máximo %d carácter."
+msgstr[1] "Usa como máximo %d caracteres."
+
+msgid "Verified: the drive matches the image."
+msgstr "Verificada: la unidad coincide con la imagen."
+
+msgid "View"
+msgstr "Ver"
+
+msgid "Waiting"
+msgstr "Esperando"
+
+msgid "Works almost everywhere. Files up to 4 GB."
+msgstr "Funciona casi en todas partes. Archivos de hasta 4 GB."
+
+msgid "Write"
+msgstr "Escribir"
+
+msgid "Write Another Image"
+msgstr "Escribir otra imagen"
+
+msgid "Write a disk image to a USB drive or memory card, ready to start a computer from it"
+msgstr "Escribe una imagen de disco en una unidad USB o tarjeta de memoria, lista para arrancar un equipo"
+
+#, c-format
+msgid "Write to %d Drives"
+msgstr "Escribir en %d unidades"
+
+msgid "Write to Drive…"
+msgstr "Escribir en la unidad…"
+
+msgid "Writing"
+msgstr "Escribiendo"
+
+#, c-format
+msgid "Writing %d Drive"
+msgid_plural "Writing %d Drives"
+msgstr[0] "Escribiendo %d unidad"
+msgstr[1] "Escribiendo %d unidades"
+
+msgid "Writing Failed"
+msgstr "Falló la escritura"
+
+msgid "Writing Stopped"
+msgstr "Escritura detenida"
+
+msgid "Writing a disk image"
+msgid_plural "Writing a disk image to several drives"
+msgstr[0] "Escribiendo una imagen de disco"
+msgstr[1] "Escribiendo una imagen de disco en varias unidades"
+
+#, c-format
+msgid "Writing failed: %s"
+msgstr "Error de escritura: %s"
+
+#, c-format
+msgid "Writing to %s was not allowed."
+msgstr "No se permitió escribir en %s."
+
+msgid "Writing was stopped before this drive."
+msgstr "La escritura se detuvo antes de esta unidad."
+
+msgid "Written"
+msgstr "Escrita"
+
+msgid "Written and checked"
+msgstr "Escrita y comprobada"
+
+msgid "You can remove the drive now."
+msgstr "Ya puedes retirar la unidad."
+
+msgid "ZIP archive"
+msgstr "Archivo ZIP"
+
+msgid "bzip2 archive"
+msgstr "Archivo bzip2"
+
+msgid "ejected"
+msgstr "expulsada"
+
+msgid "exFAT is unavailable on this computer. Choose FAT32."
+msgstr "exFAT no está disponible en este equipo. Elige FAT32."
+
+msgid "finishing"
+msgstr "terminando"
+
+msgid "less than a minute left"
+msgstr "queda menos de un minuto"
+
+msgid "the assistant"
+msgstr "el asistente"
+
+msgid "the compressed data ends too early"
+msgstr "los datos comprimidos terminan demasiado pronto"
+
+msgid "the pasted text"
+msgstr "el texto pegado"

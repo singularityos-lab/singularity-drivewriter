@@ -1,6 +1,10 @@
 [Desktop Entry]
 Name=Drive Writer
+Name[es]=Grabador de unidades
+Name[it]=Scrittura unità
 Comment=Write disk images to USB drives and memory cards
+Comment[es]=Escribe imágenes de disco en unidades USB y tarjetas de memoria
+Comment[it]=Scrivi immagini disco su unità USB e schede di memoria
 Exec=singularity-drivewriter %f
 Icon=dev.sinty.drivewriter
 Terminal=false
@@ -9,9 +13,13 @@ Categories=Utility;System;
 X-Sinty-FormFactors=desktop;tablet;phone
 MimeType=application/x-cd-image;application/x-raw-disk-image;application/x-raw-disk-image-xz-compressed;application/vnd.efi.iso;application/vnd.efi.img;
 Keywords=usb;iso;image;flash;write;burn;bootable;drive;installer;
+Keywords[es]=usb;iso;imagen;flash;escribir;grabar;arrancable;unidad;pendrive;
+Keywords[it]=usb;iso;immagine;flash;scrivere;masterizzare;avviabile;unità;chiavetta;
 StartupWMClass=dev.sinty.drivewriter
 Actions=restore-drive;
 
 [Desktop Action restore-drive]
 Name=Restore a Drive
+Name[es]=Restaurar una unidad
+Name[it]=Ripristina un'unità
 Exec=singularity-drivewriter --restore
